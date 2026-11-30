@@ -38,12 +38,18 @@ Los puertos y credenciales se configuran mediante variables de entorno; no se de
 
 `EXTERNAL_MODE=http` utiliza las URLs configuradas:
 
-- Materiales: `GET {MATERIALES_BASE_URL}/materiales/{referencia}`. Respuesta esperada: `{"id":"...","formula":{"estado":"APROBADA","version":"...","items":[...]}}`.
-- Inventario: `GET {INVENTARIO_BASE_URL}/inventario/{referencia}`. Respuesta esperada: `{"faltantes":[...]}`.
-- Descuento: `POST {INVENTARIO_BASE_URL}/inventario`. Envía `fabricacion_id`, `referencia_material`, `formula`, `cantidad` y cabecera `Idempotency-Key`.
-- Notificaciones: el cliente de notificaciones es un adaptador mínimo y debe ajustarse al contrato real.
+- Materiales: `GET {MATERIALES_BASE_URL}/materiales/{id}` consulta un material. `GET {MATERIALES_BASE_URL}/formulas/{id}` consulta una fórmula; Fabricación solo permite iniciar una orden cuando el estado recibido es `APROBADA`.
+- Inventario: se consulta `GET {INVENTARIO_BASE_URL}/inventario/materias-primas` y `GET {INVENTARIO_BASE_URL}/inventario/articulos-terceros`, enviando el filtro opcional `Buscar`. Se espera una lista de artículos con `codigo` y `existencias`; materias primas también pueden incluir `unidadMedida`.
+- Salidas de fabricación: `POST {INVENTARIO_BASE_URL}/inventario/salidas/fabricacion` envía `referenciaFabricacion`, `fecha` y `articulos` (`codigo` y `cantidad`). Las cantidades se calculan multiplicando cada componente de la fórmula por la cantidad de unidades de la orden.
+- Notificaciones: se envía `POST {NOTIFICACIONES_BASE_URL}/eventos`; el contrato de este servicio no fue proporcionado.
 
-Estas formas son convenciones provisionales del arquetipo porque los documentos OpenAPI no fueron adjuntados durante la generación.
+**Bloqueo de integración con Materiales:** el modelo, esquema y API de Fabricación solo contienen `referenciaProducto`/`referencia_material`; no contienen el ID de fórmula ni una relación para obtenerlo. Tampoco se sabe si `referenciaProducto` es el ID del material o su SKU. No se debe tratar esa referencia como ID de `GET /materiales/{id}` ni de `GET /formulas/{id}`. En modo HTTP, registro, validación y consulta/inicio de fórmula quedan bloqueados con 503 hasta que Materiales confirme ambos vínculos y Fabricación reciba o pueda resolver esos identificadores. El modo mock no valida estas relaciones.
+
+**Bloqueo de integración con Inventario:** `insumosTerceros` solo contiene `tipo` y `cantidad`, no el código de artículo requerido por Inventario; las órdenes con esos insumos no se validan ni se cierran hasta acordar el campo/mapeo. El contrato recibido tampoco describe el formato del resultado de `POST /salidas/fabricacion`; como un 201 puede incluir líneas rechazadas, el cierre y el reintento quedan bloqueados en modo HTTP (503, sin mutar la orden) hasta recibir el esquema de respuesta que permita comprobar todas las líneas y conciliar reintentos. No se afirma idempotencia porque no está en el contrato.
+
+**Patent Sweep:** Fabricación no llama directamente a Patent Sweep ni añade endpoints para ese servicio. Materiales es responsable de solicitar la evaluación y recibir el dictamen; Fabricación consume el estado de la fórmula desde Materiales y rechaza el inicio con 409 si no es `APROBADA`.
+
+Los nombres JSON documentados aquí para filtros, cantidades y campos se usan según el contrato disponible. Confirme con los equipos los esquemas OpenAPI exactos (incluidos nombres/capitalización, envoltura de las listas, componentes de fórmula, unidades y formato de `fecha`). Notificaciones sigue sin contrato adjunto.
 
 ## Autenticación
 
@@ -76,11 +82,11 @@ La modificación de órdenes acepta cantidad, especificaciones técnicas, insumo
 ## Decisiones y limitaciones conocidas
 
 - `No Sincronizado` es un estado de sincronización independiente. Como convención del arquetipo, la orden permanece `En Proceso` hasta que Inventario confirme el descuento; entonces pasa a `Cerrada`.
-- El identificador de fabricación se usa como `Idempotency-Key`; Inventario debe soportar esa semántica para evitar descuentos duplicados.
+- No se envía una cabecera `Idempotency-Key`: el contrato disponible no la define.
 - La cola persistente no está implementada. La consulta de fórmula es asíncrona a nivel HTTP, pero no utiliza un broker ni un worker durable.
 - `modo=urgencia` aún no ordena por existencia física de producto terminado: requiere el contrato correspondiente de Inventario.
-- El cierre captura fallos de Inventario y marca `No Sincronizado`; el reintento manual vuelve a enviar el descuento. La garantía de no duplicación depende del soporte de idempotencia del servicio externo.
+- El cierre captura fallos de Inventario y marca `No Sincronizado`; el reintento manual vuelve a enviar la salida. La garantía contra duplicados depende de confirmar la semántica de la referencia y el comportamiento ante salidas parciales en Inventario.
 - La integración real debe validarse contra los OpenAPI de los tres servicios.
-- El bootstrap crea tablas automáticamente para facilitar la ejecución inicial. En entornos administrados se deben ejecutar migraciones Alembic.
+- El bootstrap crea tablas automáticamente para facilitar la ejecución inicial. En entornos administrados se deben ejecutar migraciones Alembic; la migración `20261130_ensure_fabricaciones_table` crea la tabla principal si aún no existe.
 - Los callbacks HTTPS deben terminar en una infraestructura TLS confiable; la API Key es una autenticación básica y debe rotarse.
 - Este arquetipo no afirma cumplir 85%/100% de cobertura todavía. Ejecuta `pytest --cov=app --cov-report=term-missing` y amplía las pruebas hasta alcanzar los umbrales requeridos.

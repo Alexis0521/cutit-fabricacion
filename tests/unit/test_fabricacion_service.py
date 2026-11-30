@@ -8,6 +8,7 @@ from app.application.schemas.fabricacion_schema import (
     FabricacionUpdate,
 )
 from app.application.services import fabricacion_service as service_module
+from app.core.config import settings
 from app.core.exceptions import DomainError
 from app.domain.entities.fabricacion import Fabricacion
 from app.domain.enums.estados import (
@@ -100,9 +101,13 @@ def respuesta_http(status: int) -> httpx.HTTPStatusError:
 
 
 @pytest.mark.anyio
-async def test_registrar_crea_y_guarda_una_orden_con_formula_aprobada(make_service):
+async def test_registrar_crea_y_guarda_una_orden_sin_suponer_formula_embebida(make_service):
     service, repository, materiales, _ = make_service()
-    materiales.obtener_material.return_value = {"formula": FORMULA}
+    materiales.obtener_material.return_value = {
+        "id": "CAD-3/8-050",
+        "sku": "CAD-3/8-050",
+        "estado": "ACTIVO",
+    }
 
     result = await service.registrar(datos_validos())
 
@@ -125,7 +130,10 @@ async def test_registrar_crea_y_guarda_una_orden_con_formula_aprobada(make_servi
 @pytest.mark.anyio
 async def test_registrar_persiste_fabricante_id_proporcionado_por_ruta(make_service):
     service, repository, materiales, _ = make_service()
-    materiales.obtener_material.return_value = {"formula": FORMULA}
+    materiales.obtener_material.return_value = {
+        "id": "CAD-3/8-050",
+        "estado": "ACTIVO",
+    }
 
     await service.registrar(datos_validos(), fabricante_id="fab-1")
 
@@ -136,7 +144,10 @@ async def test_registrar_persiste_fabricante_id_proporcionado_por_ruta(make_serv
 @pytest.mark.anyio
 async def test_registrar_sin_insumos_de_terceros_es_valido(make_service):
     service, repository, materiales, _ = make_service()
-    materiales.obtener_material.return_value = {"formula": FORMULA}
+    materiales.obtener_material.return_value = {
+        "id": "CAD-3/8-050",
+        "estado": "ACTIVO",
+    }
 
     await service.registrar(datos_validos(insumosTerceros=None, observaciones=None))
 
@@ -145,39 +156,33 @@ async def test_registrar_sin_insumos_de_terceros_es_valido(make_service):
 
 @pytest.mark.anyio
 @pytest.mark.parametrize(
-    ("estado", "mensaje"),
-    [
-        ("BORRADOR", "La fórmula de la referencia aún no está aprobada"),
-        ("EVALUANDO_PATENTE", "La fórmula de la referencia aún no está aprobada"),
-        (
-            "RECHAZADA_POR_INFRACCION",
-            "La fórmula de la referencia fue rechazada por infracción de patente y no puede fabricarse",
-        ),
-        (None, "La fórmula de la referencia aún no está aprobada"),
-    ],
+    "estado",
+    ["BORRADOR", "EVALUANDO_PATENTE", "APROBADA", "RECHAZADA_POR_INFRACCION"],
 )
-async def test_registrar_rechaza_formula_no_aprobada_con_409(make_service, estado, mensaje):
+async def test_registrar_no_interpreta_estado_de_formula_desde_material(
+    make_service, estado
+):
     service, repository, materiales, _ = make_service()
-    materiales.obtener_material.return_value = {"formula": {"estado": estado}}
+    materiales.obtener_material.return_value = {
+        "id": "CAD-3/8-050",
+        "estado": estado,
+    }
 
-    with pytest.raises(DomainError) as error:
-        await service.registrar(datos_validos())
+    await service.registrar(datos_validos())
 
-    assert error.value.status_code == 409
-    assert error.value.message == mensaje
-    repository.save.assert_not_called()
+    repository.save.assert_called_once()
+    materiales.obtener_formula.assert_not_awaited()
 
 
 @pytest.mark.anyio
-async def test_registrar_sin_formula_en_el_material_devuelve_409(make_service):
+async def test_registrar_no_exige_formula_anidada_en_material(make_service):
     service, repository, materiales, _ = make_service()
     materiales.obtener_material.return_value = {"id": "CAD-3/8-050"}
 
-    with pytest.raises(DomainError) as error:
-        await service.registrar(datos_validos())
+    await service.registrar(datos_validos())
 
-    assert error.value.status_code == 409
-    repository.save.assert_not_called()
+    repository.save.assert_called_once()
+    materiales.obtener_formula.assert_not_awaited()
 
 
 @pytest.mark.anyio
@@ -192,6 +197,21 @@ async def test_registrar_referencia_inexistente_devuelve_422(make_service):
         422,
         "La referencia de producto no es válida",
     )
+    repository.save.assert_not_called()
+
+
+@pytest.mark.anyio
+async def test_registrar_http_bloquea_referencia_sin_mapeo_a_id_de_material(
+    make_service, monkeypatch
+):
+    service, repository, materiales, _ = make_service()
+    monkeypatch.setattr(settings, "external_mode", "http")
+
+    with pytest.raises(DomainError, match="si referenciaProducto es el ID") as error:
+        await service.registrar(datos_validos())
+
+    assert error.value.status_code == 503
+    materiales.obtener_material.assert_not_awaited()
     repository.save.assert_not_called()
 
 
@@ -258,7 +278,10 @@ async def test_registrar_no_consulta_materiales_si_el_formato_es_invalido(
 @pytest.mark.anyio
 async def test_registrar_desde_notificacion_no_exige_especificaciones(make_service):
     service, repository, materiales, _ = make_service()
-    materiales.obtener_material.return_value = {"formula": FORMULA}
+    materiales.obtener_material.return_value = {
+        "id": "CAD-3/8-050",
+        "estado": "ACTIVO",
+    }
     data = datos_validos(especificaciones=None)
 
     await service.registrar(data, desde_notificacion=True)
@@ -635,14 +658,49 @@ async def test_validar_inventario_no_disponible(make_service):
 
 
 @pytest.mark.anyio
-async def test_formula_error_inesperado_devuelve_503(make_service):
+async def test_validar_bloquea_insumo_tercero_sin_codigo_inventario(make_service):
+    entity = make_fabricacion(insumos_terceros=[{"tipo": "Motosierra", "cantidad": 1}])
+    service, repository, materiales, inventario = make_service(entity)
+
+    with pytest.raises(DomainError, match="código de artículo en Inventario") as error:
+        await service.validar(entity.id)
+
+    assert error.value.status_code == 409
+    materiales.obtener_formula.assert_not_awaited()
+    inventario.consultar_disponibilidad.assert_not_awaited()
+    repository.save.assert_not_called()
+
+
+@pytest.mark.anyio
+async def test_validar_articulo_inexistente_en_inventario_devuelve_409(make_service):
+    entity = make_fabricacion()
+    service, repository, materiales, inventario = make_service(entity)
+    materiales.obtener_formula.return_value = {
+        "items": [{
+            "codigo": "ACERO",
+            "descripcion": "Acero",
+            "cantidad": 100,
+            "unidad": "g",
+        }]
+    }
+    inventario.consultar_disponibilidad.side_effect = respuesta_http(404)
+
+    with pytest.raises(DomainError) as error:
+        await service.validar(entity.id)
+
+    assert error.value.status_code == 409
+    assert "ACERO" in error.value.message
+    assert entity.estado == EstadoFabricacion.REGISTRADA
+    repository.save.assert_not_called()
+
+
+@pytest.mark.anyio
+async def test_formula_json_invalido_devuelve_503(make_service):
     entity = make_fabricacion()
 
     service, repository, materiales, _ = make_service(entity)
 
-    materiales.obtener_formula.side_effect = RuntimeError(
-        "Error inesperado de Materiales"
-    )
+    materiales.obtener_formula.side_effect = ValueError("JSON inválido")
 
     with pytest.raises(DomainError) as error:
         await service.formula(entity.id)
@@ -766,11 +824,17 @@ async def test_iniciar_orden_inexistente_devuelve_404(make_service):
 
 
 @pytest.mark.anyio
-async def test_iniciar_formula_no_aprobada_conserva_estado_validado(make_service):
+@pytest.mark.parametrize(
+    "estado",
+    ["BORRADOR", "EVALUANDO_PATENTE", "RECHAZADA_POR_INFRACCION"],
+)
+async def test_iniciar_formula_no_aprobada_conserva_estado_validado(
+    make_service, estado
+):
     entity = make_fabricacion(estado=EstadoFabricacion.VALIDADA)
     service, repository, materiales, _ = make_service(entity)
     materiales.obtener_formula.return_value = {
-        "estado": "BORRADOR",
+        "estado": estado,
         "version": "2",
     }
 
@@ -838,6 +902,26 @@ async def test_iniciar_materiales_404_no_se_trata_como_indisponibilidad(make_ser
 
     assert error.value.status_code == 404
     assert entity.estado == EstadoFabricacion.VALIDADA
+    repository.save.assert_not_called()
+
+
+@pytest.mark.anyio
+async def test_iniciar_http_bloquea_si_no_hay_vinculo_a_id_formula(
+    make_service, monkeypatch
+):
+    entity = make_fabricacion(estado=EstadoFabricacion.VALIDADA)
+    service, repository, materiales, _ = make_service(entity)
+    monkeypatch.setattr(settings, "external_mode", "http")
+
+    with pytest.raises(DomainError, match="confirmar cómo se obtiene el ID de fórmula") as error:
+        await service.iniciar(
+            entity.id,
+            {"role": "GERENTE_FABRICACION"},
+        )
+
+    assert error.value.status_code == 503
+    assert entity.estado == EstadoFabricacion.VALIDADA
+    materiales.obtener_formula.assert_not_awaited()
     repository.save.assert_not_called()
 
 
@@ -1009,7 +1093,7 @@ async def test_cerrar_descuenta_inventario_y_guarda_estado_cerrado(make_service)
 
     assert result is entity
     inventario.descontar.assert_awaited_once_with(
-        str(entity.id), "MAT-1", FORMULA, 3
+        str(entity.id), FORMULA, 3
     )
     assert repository.save.call_count == 2
     assert entity.estado == EstadoFabricacion.CERRADA
@@ -1064,6 +1148,45 @@ async def test_cerrar_rechaza_fabricacion_fuera_de_proceso(make_service):
 
 
 @pytest.mark.anyio
+async def test_cerrar_bloquea_insumo_tercero_sin_codigo_inventario(make_service):
+    entity = make_fabricacion(
+        estado=EstadoFabricacion.EN_PROCESO,
+        insumos_terceros=[{"tipo": "Motosierra", "cantidad": 1}],
+    )
+    service, repository, _, inventario = make_service(entity)
+
+    with pytest.raises(DomainError, match="código de artículo en Inventario") as error:
+        await service.cerrar(entity.id)
+
+    assert error.value.status_code == 409
+    assert entity.estado == EstadoFabricacion.EN_PROCESO
+    assert entity.sync_attempts == 0
+    inventario.descontar.assert_not_awaited()
+    repository.save.assert_not_called()
+
+
+@pytest.mark.anyio
+async def test_cerrar_http_bloquea_si_respuesta_parcial_no_es_verificable(
+    make_service, monkeypatch
+):
+    entity = make_fabricacion(
+        estado=EstadoFabricacion.EN_PROCESO,
+        formula_snapshot=FORMULA,
+    )
+    service, repository, _, inventario = make_service(entity)
+    monkeypatch.setattr(settings, "external_mode", "http")
+
+    with pytest.raises(DomainError, match="confirmar que todas las líneas") as error:
+        await service.cerrar(entity.id)
+
+    assert error.value.status_code == 503
+    assert entity.estado == EstadoFabricacion.EN_PROCESO
+    assert entity.sync_attempts == 0
+    inventario.descontar.assert_not_awaited()
+    repository.save.assert_not_called()
+
+
+@pytest.mark.anyio
 async def test_sincronizar_cierra_orden_no_sincronizada(make_service):
     entity = make_fabricacion(
         estado=EstadoFabricacion.EN_PROCESO,
@@ -1076,7 +1199,7 @@ async def test_sincronizar_cierra_orden_no_sincronizada(make_service):
 
     assert result is entity
     inventario.descontar.assert_awaited_once_with(
-        str(entity.id), "MAT-1", FORMULA, 3
+        str(entity.id), FORMULA, 3
     )
     assert entity.estado == EstadoFabricacion.CERRADA
     assert entity.sincronizacion == EstadoSincronizacion.SINCRONIZADO
@@ -1106,9 +1229,10 @@ async def test_sincronizar_propaga_fallo_de_inventario_y_conserva_estado(make_se
     service, repository, _, inventario = make_service(entity)
     inventario.descontar.side_effect = httpx.ConnectError("inventory unavailable")
 
-    with pytest.raises(httpx.ConnectError, match="inventory unavailable"):
+    with pytest.raises(DomainError, match="No se pudo sincronizar") as error:
         await service.sincronizar(entity.id)
 
+    assert error.value.status_code == 503
     assert entity.estado == EstadoFabricacion.EN_PROCESO
     assert entity.sincronizacion == EstadoSincronizacion.NO_SINCRONIZADO
     repository.save.assert_not_called()

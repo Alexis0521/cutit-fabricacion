@@ -8,7 +8,8 @@ class NotificacionesClient:
         if settings.external_mode == "mock":
             return
         async with httpx.AsyncClient(timeout=settings.external_timeout_seconds) as client:
-            await client.post(
+            response = await client.post(
                 f"{settings.notificaciones_base_url}/eventos",
                 json={"evento": evento, "payload": payload},
             )
+            response.raise_for_status()
