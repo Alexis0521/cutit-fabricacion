@@ -36,6 +36,8 @@ class FabricacionRepository:
             "started_at": entity.started_at,
             "closed_at": entity.closed_at,
             "sync_attempts": entity.sync_attempts,
+            "cantidad_producida": entity.cantidad_producida,
+            "fecha_cierre": entity.fecha_cierre,
             "especificaciones": entity.especificaciones,
         }
         if model is None:
@@ -80,4 +82,6 @@ class FabricacionRepository:
         entity.started_at = model.started_at
         entity.closed_at = model.closed_at
         entity.sync_attempts = model.sync_attempts
+        entity.cantidad_producida = model.cantidad_producida
+        entity.fecha_cierre = model.fecha_cierre
         return entity

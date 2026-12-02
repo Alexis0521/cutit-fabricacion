@@ -1,9 +1,11 @@
+from datetime import date, datetime, timedelta, timezone
 from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
 
 from app.application.schemas.fabricacion_schema import (
+    CierreCreate,
     FabricacionCreate,
     FabricacionUpdate,
 )
@@ -16,7 +18,10 @@ from app.domain.enums.estados import (
     EstadoSincronizacion,
     TipoProducto,
 )
-from app.infrastructure.external.inventario_client import InventarioClient
+from app.infrastructure.external.inventario_client import (
+    InventarioClient,
+    InventarioNoConfirmoError,
+)
 from app.infrastructure.external.materiales_client import MaterialesClient
 from app.infrastructure.repositories.fabricacion_repository import FabricacionRepository
 
@@ -71,7 +76,7 @@ def make_service(monkeypatch: pytest.MonkeyPatch):
 
         inventario = Mock(spec=InventarioClient)
         inventario.consultar_disponibilidad = AsyncMock()
-        inventario.descontar = AsyncMock()
+        inventario.registrar_cierre_fabricacion = AsyncMock()
 
         monkeypatch.setattr(service_module, "FabricacionRepository", lambda _: repository)
         monkeypatch.setattr(service_module, "MaterialesClient", lambda: materiales)
@@ -324,7 +329,7 @@ async def test_validar_con_faltantes_devuelve_la_entidad_sin_cambiarla(make_serv
     materiales.obtener_formula.assert_awaited_once_with("MAT-1")
     inventario.consultar_disponibilidad.assert_awaited_once_with("ACERO")
     repository.save.assert_not_called()
-    inventario.descontar.assert_not_awaited()
+    inventario.registrar_cierre_fabricacion.assert_not_awaited()
 
 
 @pytest.mark.anyio
@@ -452,7 +457,7 @@ async def test_validar_sin_faltantes_transiciona_y_guarda_como_validada(make_ser
     assert entity.estado == EstadoFabricacion.VALIDADA
 
     repository.save.assert_called_once_with(entity)
-    inventario.descontar.assert_not_awaited()
+    inventario.registrar_cierre_fabricacion.assert_not_awaited()
 
 
 @pytest.mark.anyio
@@ -1081,161 +1086,331 @@ async def test_formula_materiales_responde_404(make_service):
     )
 
 
-@pytest.mark.anyio
-async def test_cerrar_descuenta_inventario_y_guarda_estado_cerrado(make_service):
+HOY = date(2026, 10, 20)
+
+
+@pytest.fixture
+def hoy_fijo(monkeypatch):
+    monkeypatch.setattr(service_module, "_hoy", lambda: HOY)
+
+
+def cierre_body(**cambios) -> CierreCreate:
+    base = {"cantidadProducida": 3, "fechaCierre": "2026-10-20"}
+    base.update(cambios)
+    return CierreCreate.model_validate(base)
+
+
+def make_cerrada(
+    sincronizacion: EstadoSincronizacion = EstadoSincronizacion.NO_SINCRONIZADO,
+    **kwargs,
+) -> Fabricacion:
     entity = make_fabricacion(
-        estado=EstadoFabricacion.EN_PROCESO,
-        formula_snapshot=FORMULA,
+        estado=EstadoFabricacion.CERRADA, sincronizacion=sincronizacion, **kwargs
     )
+    entity.cantidad_producida = 3
+    entity.fecha_cierre = HOY
+    entity.sync_attempts = 1
+    return entity
+
+
+@pytest.mark.anyio
+async def test_cerrar_reporta_a_inventario_y_deja_la_orden_sincronizada(make_service, hoy_fijo):
+    entity = make_fabricacion(estado=EstadoFabricacion.EN_PROCESO, formula_snapshot=FORMULA)
     service, repository, _, inventario = make_service(entity)
 
-    result = await service.cerrar(entity.id)
+    result = await service.cerrar(entity.id, cierre_body())
 
     assert result is entity
-    inventario.descontar.assert_awaited_once_with(
-        str(entity.id), FORMULA, 3
+    inventario.registrar_cierre_fabricacion.assert_awaited_once_with(
+        referencia_fabricacion="ORD-000123",
+        tipo_producto="Cadena",
+        referencia_producto="MAT-1",
+        cantidad_producida=3,
+        fecha_cierre=HOY,
+        insumos_terceros=[],
     )
     assert repository.save.call_count == 2
     assert entity.estado == EstadoFabricacion.CERRADA
     assert entity.sincronizacion == EstadoSincronizacion.SINCRONIZADO
+    assert entity.cantidad_producida == 3
+    assert entity.fecha_cierre == HOY
     assert entity.sync_attempts == 1
     assert entity.closed_at is not None
 
 
 @pytest.mark.anyio
-async def test_cerrar_marca_no_sincronizada_si_inventario_falla_por_http(make_service):
-    entity = make_fabricacion(
-        estado=EstadoFabricacion.EN_PROCESO,
-        formula_snapshot=FORMULA,
-    )
-    service, repository, _, inventario = make_service(entity)
-    inventario.descontar.side_effect = httpx.ConnectError("inventory unavailable")
+async def test_cerrar_envia_los_insumos_de_terceros_declarados(make_service, hoy_fijo):
+    insumos = [{"tipo": "Motosierra", "cantidad": 3}]
+    entity = make_fabricacion(estado=EstadoFabricacion.EN_PROCESO, insumos_terceros=insumos)
+    service, _, _, inventario = make_service(entity)
 
-    result = await service.cerrar(entity.id)
+    await service.cerrar(entity.id, cierre_body())
+
+    llamada = inventario.registrar_cierre_fabricacion.await_args.kwargs
+    assert llamada["insumos_terceros"] == insumos
+
+
+@pytest.mark.anyio
+async def test_cerrar_persiste_el_cierre_antes_de_llamar_a_inventario(make_service, hoy_fijo):
+    entity = make_fabricacion(estado=EstadoFabricacion.EN_PROCESO)
+    service, repository, _, inventario = make_service(entity)
+    estados_al_llamar = []
+
+    async def espiar(**_):
+        estados_al_llamar.append(
+            (repository.save.call_count, entity.estado, entity.sincronizacion)
+        )
+
+    inventario.registrar_cierre_fabricacion.side_effect = espiar
+
+    await service.cerrar(entity.id, cierre_body())
+
+    assert estados_al_llamar == [
+        (1, EstadoFabricacion.CERRADA, EstadoSincronizacion.PENDIENTE)
+    ]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "fallo",
+    [
+        httpx.ConnectError("inventory unavailable"),
+        httpx.ReadTimeout("timeout"),
+        respuesta_http(503),
+        respuesta_http(422),
+        InventarioNoConfirmoError("sin confirmar"),
+    ],
+)
+async def test_cerrar_si_inventario_no_confirma_queda_cerrada_no_sincronizada(
+    make_service, hoy_fijo, fallo
+):
+    entity = make_fabricacion(estado=EstadoFabricacion.EN_PROCESO)
+    service, repository, _, inventario = make_service(entity)
+    inventario.registrar_cierre_fabricacion.side_effect = fallo
+
+    result = await service.cerrar(entity.id, cierre_body())
 
     assert result is entity
     assert repository.save.call_count == 2
-    assert entity.estado == EstadoFabricacion.EN_PROCESO
+    assert entity.estado == EstadoFabricacion.CERRADA
     assert entity.sincronizacion == EstadoSincronizacion.NO_SINCRONIZADO
-    assert entity.sync_attempts == 1
-    assert entity.closed_at is None
+    assert entity.cantidad_producida == 3
+    assert entity.fecha_cierre == HOY
+    assert entity.closed_at is not None
 
 
 @pytest.mark.anyio
-async def test_cerrar_propaga_errores_no_http(make_service):
+async def test_cerrar_error_inesperado_se_propaga_sin_perder_el_cierre(make_service, hoy_fijo):
     entity = make_fabricacion(estado=EstadoFabricacion.EN_PROCESO)
     service, repository, _, inventario = make_service(entity)
-    inventario.descontar.side_effect = RuntimeError("unexpected failure")
+    inventario.registrar_cierre_fabricacion.side_effect = RuntimeError("unexpected failure")
 
     with pytest.raises(RuntimeError, match="unexpected failure"):
-        await service.cerrar(entity.id)
+        await service.cerrar(entity.id, cierre_body())
 
     assert repository.save.call_count == 1
-    assert entity.estado == EstadoFabricacion.EN_PROCESO
-    assert entity.sync_attempts == 1
+    assert entity.estado == EstadoFabricacion.CERRADA
+    assert entity.sincronizacion == EstadoSincronizacion.PENDIENTE
+    assert entity.cantidad_producida == 3
 
 
 @pytest.mark.anyio
-async def test_cerrar_rechaza_fabricacion_fuera_de_proceso(make_service):
-    entity = make_fabricacion()
-    service, repository, _, inventario = make_service(entity)
+async def test_cerrar_orden_inexistente_devuelve_404(make_service, hoy_fijo):
+    service, repository, _, inventario = make_service(None)
 
-    with pytest.raises(DomainError, match="Solo se pueden cerrar"):
-        await service.cerrar(entity.id)
+    with pytest.raises(DomainError) as error:
+        await service.cerrar("ORD-000999", cierre_body())
 
-    inventario.descontar.assert_not_awaited()
+    assert (error.value.status_code, error.value.message) == (404, "No se encontró la orden")
+    inventario.registrar_cierre_fabricacion.assert_not_awaited()
     repository.save.assert_not_called()
 
 
 @pytest.mark.anyio
-async def test_cerrar_bloquea_insumo_tercero_sin_codigo_inventario(make_service):
-    entity = make_fabricacion(
-        estado=EstadoFabricacion.EN_PROCESO,
-        insumos_terceros=[{"tipo": "Motosierra", "cantidad": 1}],
-    )
+@pytest.mark.parametrize(
+    "estado",
+    [EstadoFabricacion.REGISTRADA, EstadoFabricacion.VALIDADA, EstadoFabricacion.CERRADA],
+)
+async def test_cerrar_orden_que_no_esta_en_proceso_devuelve_409(make_service, hoy_fijo, estado):
+    entity = make_fabricacion(estado=estado)
     service, repository, _, inventario = make_service(entity)
 
-    with pytest.raises(DomainError, match="código de artículo en Inventario") as error:
-        await service.cerrar(entity.id)
+    with pytest.raises(DomainError) as error:
+        await service.cerrar(entity.id, cierre_body())
+
+    assert (error.value.status_code, error.value.message) == (
+        409,
+        "No es posible cerrar la orden en su estado actual",
+    )
+    inventario.registrar_cierre_fabricacion.assert_not_awaited()
+    repository.save.assert_not_called()
+
+
+@pytest.mark.anyio
+async def test_cerrar_valida_el_estado_antes_que_los_datos(make_service, hoy_fijo):
+    entity = make_fabricacion(estado=EstadoFabricacion.VALIDADA)
+    service, _, _, _ = make_service(entity)
+
+    with pytest.raises(DomainError) as error:
+        await service.cerrar(entity.id, None)
 
     assert error.value.status_code == 409
-    assert entity.estado == EstadoFabricacion.EN_PROCESO
-    assert entity.sync_attempts == 0
-    inventario.descontar.assert_not_awaited()
-    repository.save.assert_not_called()
 
 
 @pytest.mark.anyio
-async def test_cerrar_http_bloquea_si_respuesta_parcial_no_es_verificable(
-    make_service, monkeypatch
+@pytest.mark.parametrize(
+    ("body", "mensaje"),
+    [
+        (None, "Faltan datos obligatorios"),
+        ({}, "Faltan datos obligatorios"),
+        ({"fechaCierre": "2026-10-20"}, "Faltan datos obligatorios"),
+        ({"cantidadProducida": 3}, "Faltan datos obligatorios"),
+        (
+            {"cantidadProducida": 0, "fechaCierre": "2026-10-20"},
+            "La cantidad producida debe ser un número entero mayor que cero",
+        ),
+        (
+            {"cantidadProducida": "3", "fechaCierre": "2026-10-20"},
+            "La cantidad producida debe ser un número entero mayor que cero",
+        ),
+        (
+            {"cantidadProducida": 2, "fechaCierre": "2026-10-20"},
+            "La cantidad producida debe ser igual a la cantidad de la orden",
+        ),
+        (
+            {"cantidadProducida": 4, "fechaCierre": "2026-10-20"},
+            "La cantidad producida debe ser igual a la cantidad de la orden",
+        ),
+        (
+            {"cantidadProducida": 3, "fechaCierre": "2026-10-21"},
+            "La fecha de cierre no puede ser una fecha futura",
+        ),
+    ],
+)
+async def test_cerrar_datos_invalidos_devuelven_422_y_no_tocan_la_orden(
+    make_service, hoy_fijo, body, mensaje
 ):
-    entity = make_fabricacion(
-        estado=EstadoFabricacion.EN_PROCESO,
-        formula_snapshot=FORMULA,
-    )
+    entity = make_fabricacion(estado=EstadoFabricacion.EN_PROCESO)
     service, repository, _, inventario = make_service(entity)
-    monkeypatch.setattr(settings, "external_mode", "http")
+    data = None if body is None else CierreCreate.model_validate(body)
 
-    with pytest.raises(DomainError, match="confirmar que todas las líneas") as error:
-        await service.cerrar(entity.id)
+    with pytest.raises(DomainError) as error:
+        await service.cerrar(entity.id, data)
 
-    assert error.value.status_code == 503
+    assert (error.value.status_code, error.value.message) == (422, mensaje)
     assert entity.estado == EstadoFabricacion.EN_PROCESO
-    assert entity.sync_attempts == 0
-    inventario.descontar.assert_not_awaited()
+    assert entity.cantidad_producida is None
+    inventario.registrar_cierre_fabricacion.assert_not_awaited()
     repository.save.assert_not_called()
 
 
+def test_hoy_usa_la_zona_horaria_de_negocio(monkeypatch):
+    monkeypatch.setattr(settings, "utc_offset_hours", -5)
+
+    assert service_module._hoy() == datetime.now(timezone(timedelta(hours=-5))).date()
+
+
 @pytest.mark.anyio
-async def test_sincronizar_cierra_orden_no_sincronizada(make_service):
-    entity = make_fabricacion(
-        estado=EstadoFabricacion.EN_PROCESO,
-        sincronizacion=EstadoSincronizacion.NO_SINCRONIZADO,
-        formula_snapshot=FORMULA,
-    )
+@pytest.mark.parametrize(
+    "estado_inicial",
+    [EstadoSincronizacion.NO_SINCRONIZADO, EstadoSincronizacion.PENDIENTE],
+)
+async def test_sincronizar_reintenta_y_deja_la_orden_sincronizada(make_service, estado_inicial):
+    entity = make_cerrada(estado_inicial)
     service, repository, _, inventario = make_service(entity)
 
     result = await service.sincronizar(entity.id)
 
     assert result is entity
-    inventario.descontar.assert_awaited_once_with(
-        str(entity.id), FORMULA, 3
+    inventario.registrar_cierre_fabricacion.assert_awaited_once_with(
+        referencia_fabricacion="ORD-000123",
+        tipo_producto="Cadena",
+        referencia_producto="MAT-1",
+        cantidad_producida=3,
+        fecha_cierre=HOY,
+        insumos_terceros=[],
     )
     assert entity.estado == EstadoFabricacion.CERRADA
     assert entity.sincronizacion == EstadoSincronizacion.SINCRONIZADO
-    assert entity.closed_at is not None
+    assert entity.sync_attempts == 2
     repository.save.assert_called_once_with(entity)
 
 
 @pytest.mark.anyio
-async def test_sincronizar_rechaza_orden_que_no_necesita_sincronizacion(make_service):
-    entity = make_fabricacion()
-    service, repository, _, inventario = make_service(entity)
+async def test_sincronizar_orden_inexistente_devuelve_404(make_service):
+    service, repository, _, inventario = make_service(None)
 
-    with pytest.raises(DomainError, match="no requiere sincronización"):
-        await service.sincronizar(entity.id)
+    with pytest.raises(DomainError) as error:
+        await service.sincronizar("ORD-000999")
 
-    inventario.descontar.assert_not_awaited()
+    assert (error.value.status_code, error.value.message) == (404, "No se encontró la orden")
+    inventario.registrar_cierre_fabricacion.assert_not_awaited()
     repository.save.assert_not_called()
 
 
 @pytest.mark.anyio
-async def test_sincronizar_propaga_fallo_de_inventario_y_conserva_estado(make_service):
-    entity = make_fabricacion(
-        estado=EstadoFabricacion.EN_PROCESO,
-        sincronizacion=EstadoSincronizacion.NO_SINCRONIZADO,
-        formula_snapshot=FORMULA,
-    )
+async def test_sincronizar_rechaza_orden_que_no_necesita_sincronizacion(make_service):
+    entity = make_cerrada(EstadoSincronizacion.SINCRONIZADO)
     service, repository, _, inventario = make_service(entity)
-    inventario.descontar.side_effect = httpx.ConnectError("inventory unavailable")
 
-    with pytest.raises(DomainError, match="No se pudo sincronizar") as error:
+    with pytest.raises(DomainError, match="no requiere sincronización") as error:
         await service.sincronizar(entity.id)
 
-    assert error.value.status_code == 503
-    assert entity.estado == EstadoFabricacion.EN_PROCESO
-    assert entity.sincronizacion == EstadoSincronizacion.NO_SINCRONIZADO
+    assert error.value.status_code == 409
+    inventario.registrar_cierre_fabricacion.assert_not_awaited()
     repository.save.assert_not_called()
+
+
+@pytest.mark.anyio
+async def test_sincronizar_rechaza_orden_que_aun_no_esta_cerrada(make_service):
+    entity = make_fabricacion(estado=EstadoFabricacion.EN_PROCESO)
+    service, repository, _, inventario = make_service(entity)
+
+    with pytest.raises(DomainError, match="aún no ha sido cerrada") as error:
+        await service.sincronizar(entity.id)
+
+    assert error.value.status_code == 409
+    inventario.registrar_cierre_fabricacion.assert_not_awaited()
+    repository.save.assert_not_called()
+
+
+@pytest.mark.anyio
+async def test_sincronizar_rechaza_orden_sin_datos_de_cierre(make_service):
+    entity = make_cerrada()
+    entity.cantidad_producida = None
+    service, _, _, inventario = make_service(entity)
+
+    with pytest.raises(DomainError, match="datos de cierre") as error:
+        await service.sincronizar(entity.id)
+
+    assert error.value.status_code == 409
+    inventario.registrar_cierre_fabricacion.assert_not_awaited()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "fallo",
+    [httpx.ConnectError("inventory unavailable"), InventarioNoConfirmoError("sin confirmar")],
+)
+async def test_sincronizar_si_inventario_no_responde_devuelve_503_y_conserva_el_cierre(
+    make_service, fallo
+):
+    entity = make_cerrada()
+    service, repository, _, inventario = make_service(entity)
+    inventario.registrar_cierre_fabricacion.side_effect = fallo
+
+    with pytest.raises(DomainError) as error:
+        await service.sincronizar(entity.id)
+
+    assert (error.value.status_code, error.value.message) == (
+        503,
+        "El módulo de Inventario no está disponible por el momento",
+    )
+    assert entity.estado == EstadoFabricacion.CERRADA
+    assert entity.sincronizacion == EstadoSincronizacion.NO_SINCRONIZADO
+    assert entity.cantidad_producida == 3
+    assert entity.sync_attempts == 2
+    repository.save.assert_called_once_with(entity)
 
 
 def test_obtener_devuelve_entidad_existente(make_service):

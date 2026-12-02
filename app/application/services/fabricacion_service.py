@@ -1,10 +1,12 @@
 import math
+from datetime import UTC, date, datetime, timedelta, timezone
 from decimal import Decimal
 
 import httpx
 from sqlalchemy.orm import Session
 
 from app.application.schemas.fabricacion_schema import (
+    CierreCreate,
     FabricacionCreate,
     FabricacionUpdate,
 )
@@ -13,14 +15,26 @@ from app.core.exceptions import DomainError
 from app.domain.entities.fabricacion import Fabricacion
 from app.domain.enums.estados import EstadoFabricacion
 from app.domain.validators import (
+    MSG_ORDEN_NO_ENCONTRADA,
     MSG_REFERENCIA_INVALIDA,
+    validar_datos_cierre,
     validar_datos_registro,
 )
-from app.infrastructure.external.inventario_client import InventarioClient
+from app.infrastructure.external.inventario_client import (
+    InventarioClient,
+    InventarioNoConfirmoError,
+)
 from app.infrastructure.external.materiales_client import MaterialesClient
 from app.infrastructure.repositories.fabricacion_repository import FabricacionRepository
 
 MSG_MATERIALES_NO_DISPONIBLE = "El módulo de Materiales no está disponible por el momento"
+MSG_INVENTARIO_NO_DISPONIBLE = "El módulo de Inventario no está disponible por el momento"
+
+
+def _hoy() -> date:
+    """Fecha actual de negocio (UTC-5 por defecto, sin horario de verano)."""
+    zona = timezone(timedelta(hours=settings.utc_offset_hours))
+    return datetime.now(UTC).astimezone(zona).date()
 
 
 class FabricacionService:
@@ -352,63 +366,62 @@ class FabricacionService:
             "insumos": insumos
         }
 
-    async def cerrar(self, fabricacion_id: str) -> Fabricacion:
-        entity = self._get(fabricacion_id)
-        self._requiere_confirmacion_salida_completa()
-        if entity.insumos_terceros:
-            raise DomainError(
-                "No se pueden registrar insumos de terceros sin su código de artículo en Inventario",
-                409,
-            )
-        entity.cerrar()
+    async def cerrar(self, fabricacion_id: str, data: CierreCreate | None = None) -> Fabricacion:
+        """HU_CSFAB_02: cierre irreversible + reporte a Inventario.
+
+        El cierre se persiste *antes* de llamar a Inventario, de modo que un fallo de
+        sincronización nunca pierde la información del cierre.
+        """
+        entity = self._get_orden(fabricacion_id)
+        entity.asegurar_en_proceso()
+        data = data or CierreCreate()
+        datos = validar_datos_cierre(
+            data.cantidad_producida, data.fecha_cierre, entity.cantidad, _hoy()
+        )
+        entity.cerrar(datos.cantidad_producida, datos.fecha_cierre)
         self.repo.save(entity)
-        try:
-            await self.inventario.descontar(
-                str(entity.id), entity.formula_snapshot, entity.cantidad
-            )
-            entity.marcar_cerrada()
-        except httpx.HTTPError:
-            entity.marcar_no_sincronizada()
-        except (TypeError, ValueError):
-            entity.marcar_no_sincronizada()
-            return self.repo.save(entity)
+        await self._reportar_a_inventario(entity)
         return self.repo.save(entity)
 
     async def sincronizar(self, fabricacion_id: str) -> Fabricacion:
-        entity = self._get(fabricacion_id)
-        if entity.sincronizacion.value != "No Sincronizado":
-            raise DomainError("La orden no requiere sincronización", 409)
-        self._requiere_confirmacion_salida_completa()
-        if entity.insumos_terceros:
-            raise DomainError(
-                "No se pueden registrar insumos de terceros sin su código de artículo en Inventario",
-                409,
-            )
-        try:
-            await self.inventario.descontar(
-                str(entity.id), entity.formula_snapshot, entity.cantidad
-            )
-        except (httpx.HTTPError, TypeError, ValueError) as exc:
-            raise DomainError(
-                "No se pudo sincronizar la salida con Inventario",
-                503,
-            ) from exc
-        entity.marcar_cerrada()
-        return self.repo.save(entity)
+        entity = self._get_orden(fabricacion_id)
+        entity.preparar_reintento_sincronizacion()
+        confirmado = await self._reportar_a_inventario(entity)
+        self.repo.save(entity)
+        if not confirmado:
+            raise DomainError(MSG_INVENTARIO_NO_DISPONIBLE, 503)
+        return entity
 
-    @staticmethod
-    def _requiere_confirmacion_salida_completa() -> None:
-        if settings.external_mode != "mock":
-            raise DomainError(
-                "Inventario debe documentar cómo confirmar que todas las líneas fueron registradas",
-                503,
+    async def _reportar_a_inventario(self, entity: Fabricacion) -> bool:
+        """Envía el cierre a Inventario y deja la orden Sincronizado / No Sincronizado."""
+        if entity.cantidad_producida is None or entity.fecha_cierre is None:
+            raise DomainError("La orden no tiene datos de cierre para sincronizar", 409)
+        try:
+            await self.inventario.registrar_cierre_fabricacion(
+                referencia_fabricacion=entity.id,
+                tipo_producto=entity.tipo_producto.value,
+                referencia_producto=entity.referencia_material,
+                cantidad_producida=entity.cantidad_producida,
+                fecha_cierre=entity.fecha_cierre,
+                insumos_terceros=entity.insumos_terceros,
             )
+        except (httpx.HTTPError, InventarioNoConfirmoError):
+            entity.marcar_no_sincronizada()
+            return False
+        entity.marcar_sincronizada()
+        return True
 
     def obtener(self, fabricacion_id: str) -> Fabricacion:
         return self._get(fabricacion_id)
 
     def listar(self, page: int, estado: str | None) -> list[Fabricacion]:
         return self.repo.list((page - 1) * 20, 20, estado)
+
+    def _get_orden(self, fabricacion_id: str) -> Fabricacion:
+        entity = self.repo.get(fabricacion_id)
+        if entity is None:
+            raise DomainError(MSG_ORDEN_NO_ENCONTRADA, 404)
+        return entity
 
     def _get(self, fabricacion_id: str) -> Fabricacion:
         entity = self.repo.get(fabricacion_id)

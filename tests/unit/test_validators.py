@@ -1,8 +1,14 @@
+from datetime import date
+
 import pytest
 
 from app.core.exceptions import DomainError
 from app.domain.enums.estados import TipoProducto
-from app.domain.validators import validar_datos_registro, validar_formula_aprobada
+from app.domain.validators import (
+    validar_datos_cierre,
+    validar_datos_registro,
+    validar_formula_aprobada,
+)
 
 VALIDO = {
     "tipo": "Cadena",
@@ -158,3 +164,79 @@ def test_formula_rechazada_por_infraccion_devuelve_409():
         validar_formula_aprobada("RECHAZADA_POR_INFRACCION")
     assert error.value.status_code == 409
     assert "rechazada por infracción de patente" in error.value.message
+
+
+# ---------------------------------------------------------------- HU_CSFAB_02: cierre
+
+HOY = date(2026, 10, 20)
+
+
+def cierre(cantidad_producida=20, fecha_cierre="2026-10-20", cantidad_orden=20, hoy=HOY):
+    return validar_datos_cierre(cantidad_producida, fecha_cierre, cantidad_orden, hoy)
+
+
+def error_cierre(**kwargs) -> DomainError:
+    with pytest.raises(DomainError) as error:
+        cierre(**kwargs)
+    return error.value
+
+
+def test_cierre_valido_devuelve_cantidad_y_fecha_normalizada():
+    datos = cierre(fecha_cierre=" 2026-10-20 ")
+    assert datos.cantidad_producida == 20
+    assert datos.fecha_cierre == date(2026, 10, 20)
+
+
+def test_cierre_acepta_fecha_pasada():
+    assert cierre(fecha_cierre="2026-01-01").fecha_cierre == date(2026, 1, 1)
+
+
+@pytest.mark.parametrize(
+    ("cantidad", "fecha", "campos"),
+    [
+        (None, "2026-10-20", ["cantidadProducida"]),
+        (20, None, ["fechaCierre"]),
+        (20, "   ", ["fechaCierre"]),
+        (None, None, ["cantidadProducida", "fechaCierre"]),
+    ],
+)
+def test_cierre_campos_obligatorios(cantidad, fecha, campos):
+    error = error_cierre(cantidad_producida=cantidad, fecha_cierre=fecha)
+    assert (error.status_code, error.message) == (422, "Faltan datos obligatorios")
+    assert [item["campo"] for item in error.extra["faltantes"]] == campos
+
+
+@pytest.mark.parametrize("cantidad", [0, -5, 20.0, 20.5, "20", True, [20]])
+def test_cierre_cantidad_debe_ser_entero_mayor_que_cero(cantidad):
+    error = error_cierre(cantidad_producida=cantidad)
+    assert (error.status_code, error.message) == (
+        422,
+        "La cantidad producida debe ser un número entero mayor que cero",
+    )
+
+
+@pytest.mark.parametrize("cantidad", [1, 19, 21, 100])
+def test_cierre_cantidad_distinta_de_la_orden(cantidad):
+    error = error_cierre(cantidad_producida=cantidad)
+    assert (error.status_code, error.message) == (
+        422,
+        "La cantidad producida debe ser igual a la cantidad de la orden",
+    )
+
+
+def test_cierre_fecha_futura_es_rechazada():
+    error = error_cierre(fecha_cierre="2026-10-21")
+    assert (error.status_code, error.message) == (
+        422,
+        "La fecha de cierre no puede ser una fecha futura",
+    )
+
+
+@pytest.mark.parametrize(
+    "fecha",
+    ["20/10/2026", "2026-13-01", "2026-02-30", "20261020", "2026-10-20T10:00:00", 20261020, True],
+)
+def test_cierre_fecha_con_formato_invalido(fecha):
+    error = error_cierre(fecha_cierre=fecha)
+    assert error.status_code == 422
+    assert error.message.startswith("La fecha de cierre no es válida")

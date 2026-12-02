@@ -1,12 +1,22 @@
-from datetime import UTC, datetime
-from decimal import Decimal
+from datetime import date
+from typing import Any
 
 import httpx
 
 from app.core.config import settings
 
 
+class InventarioNoConfirmoError(Exception):
+    """Inventario respondió, pero no confirmó todas las operaciones del cierre."""
+
+
 class InventarioClient:
+    @staticmethod
+    def _headers() -> dict[str, str]:
+        if not settings.inventario_api_key:
+            return {}
+        return {settings.inventario_api_key_header: settings.inventario_api_key}
+
     async def consultar_disponibilidad(self, codigo_material: str) -> dict:
         if settings.external_mode == "mock":
             return {
@@ -25,6 +35,7 @@ class InventarioClient:
                 response = await client.get(
                     f"{settings.inventario_base_url}/inventario/{endpoint}",
                     params={"Buscar": codigo_material},
+                    headers=self._headers(),
                 )
                 response.raise_for_status()
                 articulos = response.json()
@@ -62,65 +73,56 @@ class InventarioClient:
             resultado["unidadMedida"] = unidad
         return resultado
 
-    async def descontar(
+    async def registrar_cierre_fabricacion(
         self,
         referencia_fabricacion: str,
-        formula: dict | None,
-        cantidad: int,
+        tipo_producto: str,
+        referencia_producto: str,
+        cantidad_producida: int,
+        fecha_cierre: date,
+        insumos_terceros: list[dict[str, Any]],
     ) -> None:
+        """POST /inventario: ingreso de producto terminado + descuentos (los calcula Inventario).
+
+        Termina sin error solo si Inventario confirma. En cualquier otro caso lanza
+        `httpx.HTTPError` (sin conexión, timeout, 4xx/5xx) o `InventarioNoConfirmoError`.
+        """
         if settings.external_mode == "mock":
             return
-        if not 1 <= len(referencia_fabricacion) <= 30:
-            raise ValueError("La referencia de fabricación debe tener 1 a 30 caracteres")
-        if not isinstance(formula, dict):
-            raise TypeError("No hay una fórmula disponible para registrar la salida")
-        items = formula.get("items")
-        if not isinstance(items, list):
-            raise TypeError("La fórmula debe contener una lista de artículos")
-        if not 1 <= len(items) <= 50:
-            raise ValueError("La fórmula debe contener entre 1 y 50 artículos")
 
-        articulos = []
-        for item in items:
-            if not isinstance(item, dict):
-                raise TypeError("La fórmula contiene un artículo inválido")
-            codigo = item.get("codigo")
-            cantidad_por_unidad = item.get("cantidad")
-            if (
-                not isinstance(codigo, str)
-                or not codigo.strip()
-                or isinstance(cantidad_por_unidad, bool)
-                or not isinstance(cantidad_por_unidad, (int, float))
-                or cantidad_por_unidad <= 0
-            ):
-                raise ValueError("La fórmula contiene un artículo inválido")
-            cantidad_total = Decimal(str(cantidad_por_unidad)) * cantidad
-            if not cantidad_total.is_finite() or cantidad_total <= 0:
-                raise ValueError("La fórmula contiene una cantidad inválida")
-            articulos.append(
-                {
-                    "codigo": codigo,
-                    "cantidad": (
-                        int(cantidad_total)
-                        if cantidad_total == cantidad_total.to_integral_value()
-                        else float(cantidad_total)
-                    ),
-                }
-            )
-
+        payload: dict[str, Any] = {
+            "referenciaFabricacion": referencia_fabricacion,
+            "tipoProducto": tipo_producto,
+            "referenciaProducto": referencia_producto,
+            "cantidad": cantidad_producida,
+            "fecha": fecha_cierre.isoformat(),
+            "insumosTerceros": insumos_terceros,
+        }
         async with httpx.AsyncClient(timeout=settings.external_timeout_seconds) as client:
             response = await client.post(
-                f"{settings.inventario_base_url}/inventario/salidas/fabricacion",
-                json={
-                    "referenciaFabricacion": referencia_fabricacion,
-                    "fecha": datetime.now(UTC).date().isoformat(),
-                    "articulos": articulos,
-                },
+                f"{settings.inventario_base_url}/inventario",
+                json=payload,
+                headers=self._headers(),
             )
-            response.raise_for_status()
-            if response.status_code != 201:
-                raise httpx.HTTPStatusError(
-                    "Inventario no confirmó la salida de fabricación",
-                    request=response.request,
-                    response=response,
-                )
+        response.raise_for_status()
+        self._verificar_confirmacion(response)
+
+    @staticmethod
+    def _verificar_confirmacion(response: httpx.Response) -> None:
+        """Valida la respuesta de Inventario (criterio 21).
+
+        AJUSTAR contra el OpenAPI real de POST /inventario: hoy se exige 200/201 y que
+        el cuerpo, si es un objeto JSON, no reporte `errores` ni `confirmado: false`.
+        """
+        if response.status_code not in (200, 201):
+            raise InventarioNoConfirmoError(
+                f"Inventario respondió {response.status_code} y no confirmó el cierre"
+            )
+        try:
+            cuerpo = response.json()
+        except ValueError:
+            return
+        if isinstance(cuerpo, dict) and (
+            cuerpo.get("errores") or cuerpo.get("confirmado") is False
+        ):
+            raise InventarioNoConfirmoError("Inventario reportó operaciones sin confirmar")

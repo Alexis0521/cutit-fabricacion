@@ -1,8 +1,14 @@
+from datetime import date
+
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
 
 from app.domain.entities.fabricacion import Fabricacion
-from app.domain.enums.estados import EstadoFabricacion, TipoProducto
+from app.domain.enums.estados import (
+    EstadoFabricacion,
+    EstadoSincronizacion,
+    TipoProducto,
+)
 from app.infrastructure.database.connection import Base
 from app.infrastructure.repositories.fabricacion_repository import FabricacionRepository
 
@@ -32,5 +38,35 @@ def test_repository_persists_fabricacion_update_fields():
         assert loaded.especificaciones_tecnicas == "Acero inoxidable"
         assert loaded.insumos_terceros == [{"nombre": "Tornillo", "cantidad": 4}]
         assert loaded.estado == EstadoFabricacion.VALIDADA
+    finally:
+        engine.dispose()
+
+
+def test_repository_persists_cierre_fields():
+    engine = create_engine("sqlite:///:memory:")
+    Base.metadata.create_all(bind=engine)
+
+    try:
+        with Session(engine) as session:
+            repository = FabricacionRepository(session)
+            entity = Fabricacion(
+                referencia_material="MAT-1",
+                tipo_producto=TipoProducto.CADENA,
+                cantidad=3,
+                estado=EstadoFabricacion.EN_PROCESO,
+            )
+            entity = repository.save(entity)
+            entity.cerrar(3, date(2026, 10, 20))
+            entity.marcar_no_sincronizada()
+            repository.save(entity)
+
+            loaded = repository.get(entity.id)
+
+        assert loaded is not None
+        assert loaded.estado == EstadoFabricacion.CERRADA
+        assert loaded.sincronizacion == EstadoSincronizacion.NO_SINCRONIZADO
+        assert loaded.cantidad_producida == 3
+        assert loaded.fecha_cierre == date(2026, 10, 20)
+        assert loaded.closed_at is not None
     finally:
         engine.dispose()

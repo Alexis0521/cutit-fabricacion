@@ -1,11 +1,14 @@
 import json
-from datetime import UTC, datetime
+from datetime import date
 
 import httpx
 import pytest
 
 from app.core.config import settings
-from app.infrastructure.external.inventario_client import InventarioClient
+from app.infrastructure.external.inventario_client import (
+    InventarioClient,
+    InventarioNoConfirmoError,
+)
 from app.infrastructure.external.materiales_client import MaterialesClient
 from app.infrastructure.external.notificaciones_client import NotificacionesClient
 
@@ -116,75 +119,6 @@ async def test_inventario_consulta_articulo_tercero_sin_inventar_unidad(
 
 
 @pytest.mark.anyio
-async def test_inventario_salida_envia_articulos_y_cantidades_calculadas(
-    install_http_handler,
-):
-    captured = []
-
-    def handler(request):
-        captured.append(request)
-        return httpx.Response(201, json={})
-
-    install_http_handler(handler)
-    formula = {
-        "items": [
-            {"codigo": "MP-1", "cantidad": 2},
-            {"codigo": "MP-2", "cantidad": 0.25},
-        ]
-    }
-
-    await InventarioClient().descontar("ORD-000123", formula, 4)
-
-    request = captured[0]
-    assert request.method == "POST"
-    assert request.url.path == "/inventario/salidas/fabricacion"
-    assert "Idempotency-Key" not in request.headers
-    payload = request.read()
-    body = json.loads(payload)
-    assert body == {
-        "referenciaFabricacion": "ORD-000123",
-        "fecha": datetime.now(UTC).date().isoformat(),
-        "articulos": [
-            {"codigo": "MP-1", "cantidad": 8},
-            {"codigo": "MP-2", "cantidad": 1},
-        ],
-    }
-
-
-@pytest.mark.anyio
-async def test_inventario_salida_respeta_limite_de_articulos(install_http_handler):
-    requests = []
-    install_http_handler(
-        lambda request: requests.append(request) or httpx.Response(201)
-    )
-    formula = {
-        "items": [
-            {"codigo": f"MP-{index}", "cantidad": 1}
-            for index in range(51)
-        ]
-    }
-
-    with pytest.raises(ValueError, match="entre 1 y 50"):
-        await InventarioClient().descontar("ORD-000123", formula, 1)
-
-    assert requests == []
-
-
-@pytest.mark.anyio
-async def test_inventario_no_acepta_respuesta_de_salida_distinta_de_201(
-    install_http_handler,
-):
-    install_http_handler(lambda request: httpx.Response(200))
-
-    with pytest.raises(httpx.HTTPStatusError):
-        await InventarioClient().descontar(
-            "ORD-000123",
-            {"items": [{"codigo": "MP-1", "cantidad": 1}]},
-            1,
-        )
-
-
-@pytest.mark.anyio
 async def test_notificaciones_expone_error_http(install_http_handler):
     install_http_handler(lambda request: httpx.Response(503))
 
@@ -200,7 +134,9 @@ async def test_clientes_en_modo_mock(monkeypatch):
         "disponible": 10000,
         "unidadMedida": "g",
     }
-    await InventarioClient().descontar("ORD-1", {"items": []}, 1)
+    await InventarioClient().registrar_cierre_fabricacion(
+        "ORD-1", "Cadena", "MAT-1", 1, date(2026, 10, 20), []
+    )
     assert await MaterialesClient().obtener_material("MAT-1") == {
         "id": "MAT-1",
         "estado": "ACTIVO",
@@ -265,27 +201,137 @@ async def test_inventario_rechaza_existencias_o_unidad_invalidas(
         await InventarioClient().consultar_disponibilidad("MP-1")
 
 
+# ------------------------------------------------ POST /inventario (HU_CSFAB_02)
+
+CIERRE = {
+    "referencia_fabricacion": "ORD-000123",
+    "tipo_producto": "Cadena",
+    "referencia_producto": "CAD-3/8-050",
+    "cantidad_producida": 20,
+    "fecha_cierre": date(2026, 10, 20),
+    "insumos_terceros": [{"tipo": "Motosierra", "cantidad": 20}],
+}
+
+
+@pytest.mark.anyio
+async def test_inventario_cierre_envia_post_inventario_con_producto_e_insumos(
+    install_http_handler,
+):
+    capturadas = []
+
+    def handler(request):
+        capturadas.append(request)
+        return httpx.Response(201, json={"confirmado": True})
+
+    install_http_handler(handler)
+
+    await InventarioClient().registrar_cierre_fabricacion(**CIERRE)
+
+    assert len(capturadas) == 1
+    request = capturadas[0]
+    assert request.method == "POST"
+    assert request.url.path == "/inventario"
+    assert json.loads(request.read()) == {
+        "referenciaFabricacion": "ORD-000123",
+        "tipoProducto": "Cadena",
+        "referenciaProducto": "CAD-3/8-050",
+        "cantidad": 20,
+        "fecha": "2026-10-20",
+        "insumosTerceros": [{"tipo": "Motosierra", "cantidad": 20}],
+    }
+
+
+@pytest.mark.anyio
+async def test_inventario_cierre_envia_la_api_key_configurada(install_http_handler, monkeypatch):
+    capturadas = []
+    install_http_handler(lambda request: capturadas.append(request) or httpx.Response(200))
+    monkeypatch.setattr(settings, "inventario_api_key", "clave-de-prueba")
+    monkeypatch.setattr(settings, "inventario_api_key_header", "X-API-Key")
+
+    await InventarioClient().registrar_cierre_fabricacion(**CIERRE)
+
+    assert capturadas[0].headers["X-API-Key"] == "clave-de-prueba"
+
+
+@pytest.mark.anyio
+async def test_inventario_cierre_sin_api_key_no_envia_cabecera(install_http_handler, monkeypatch):
+    capturadas = []
+    install_http_handler(lambda request: capturadas.append(request) or httpx.Response(200))
+    monkeypatch.setattr(settings, "inventario_api_key", "")
+
+    await InventarioClient().registrar_cierre_fabricacion(**CIERRE)
+
+    assert "X-API-Key" not in capturadas[0].headers
+
+
+@pytest.mark.anyio
+async def test_inventario_consulta_tambien_envia_la_api_key(install_http_handler, monkeypatch):
+    capturadas = []
+    install_http_handler(
+        lambda request: capturadas.append(request) or httpx.Response(200, json=[])
+    )
+    monkeypatch.setattr(settings, "inventario_api_key", "clave-de-prueba")
+
+    await InventarioClient().consultar_disponibilidad("MP-1")
+
+    assert all(r.headers["X-API-Key"] == "clave-de-prueba" for r in capturadas)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("status", [200, 201])
+async def test_inventario_cierre_confirma_con_200_o_201(install_http_handler, status):
+    install_http_handler(lambda request: httpx.Response(status))
+
+    await InventarioClient().registrar_cierre_fabricacion(**CIERRE)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("status", [400, 404, 409, 422, 500, 503])
+async def test_inventario_cierre_error_http_no_confirma(install_http_handler, status):
+    install_http_handler(lambda request: httpx.Response(status))
+
+    with pytest.raises(httpx.HTTPStatusError):
+        await InventarioClient().registrar_cierre_fabricacion(**CIERRE)
+
+
+@pytest.mark.anyio
+async def test_inventario_cierre_204_no_es_confirmacion(install_http_handler):
+    install_http_handler(lambda request: httpx.Response(204))
+
+    with pytest.raises(InventarioNoConfirmoError, match="204"):
+        await InventarioClient().registrar_cierre_fabricacion(**CIERRE)
+
+
 @pytest.mark.anyio
 @pytest.mark.parametrize(
-    ("referencia", "formula", "cantidad", "mensaje"),
-    [
-        ("", {"items": [{"codigo": "MP-1", "cantidad": 1}]}, 1, "1 a 30"),
-        ("ORD-1", None, 1, "fórmula"),
-        ("ORD-1", {}, 1, "lista de artículos"),
-        ("ORD-1", {"items": ["MP-1"]}, 1, "artículo inválido"),
-        ("ORD-1", {"items": [{"codigo": "", "cantidad": 1}]}, 1, "artículo inválido"),
-        ("ORD-1", {"items": [{"codigo": "MP-1", "cantidad": True}]}, 1, "artículo inválido"),
-        ("ORD-1", {"items": [{"codigo": "MP-1", "cantidad": -1}]}, 1, "artículo inválido"),
-    ],
+    "cuerpo",
+    [{"errores": ["MP-1 sin existencias"]}, {"confirmado": False}],
 )
-async def test_inventario_salida_valida_referencia_formula_y_articulos(
-    monkeypatch,
-    referencia,
-    formula,
-    cantidad,
-    mensaje,
-):
-    monkeypatch.setattr(settings, "external_mode", "http")
+async def test_inventario_cierre_con_operaciones_sin_confirmar(install_http_handler, cuerpo):
+    install_http_handler(lambda request: httpx.Response(201, json=cuerpo))
 
-    with pytest.raises((TypeError, ValueError), match=mensaje):
-        await InventarioClient().descontar(referencia, formula, cantidad)
+    with pytest.raises(InventarioNoConfirmoError, match="sin confirmar"):
+        await InventarioClient().registrar_cierre_fabricacion(**CIERRE)
+
+
+@pytest.mark.anyio
+async def test_inventario_cierre_acepta_cuerpo_que_no_es_objeto_json(install_http_handler):
+    install_http_handler(lambda request: httpx.Response(201, json=["ok"]))
+
+    await InventarioClient().registrar_cierre_fabricacion(**CIERRE)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "error",
+    [httpx.ConnectError("sin conexión"), httpx.ReadTimeout("timeout")],
+)
+async def test_inventario_cierre_sin_respuesta_propaga_error_de_red(install_http_handler, error):
+    def handler(request):
+        raise error
+
+    install_http_handler(handler)
+
+    with pytest.raises(httpx.HTTPError):
+        await InventarioClient().registrar_cierre_fabricacion(**CIERRE)
+
