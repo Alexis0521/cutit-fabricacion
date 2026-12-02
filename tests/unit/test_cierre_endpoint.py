@@ -438,7 +438,7 @@ def test_sincronizacion_exitosa_devuelve_200_para_cada_rol_autorizado(entorno, r
 
 
 def test_sincronizacion_con_inventario_caido_devuelve_503_y_conserva_el_cierre(entorno):
-    cliente, repo, inventario = entorno
+    cliente, repo, _ = entorno
     sembrar_no_sincronizada(entorno)
 
     response = sincronizar(cliente)
