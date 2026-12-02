@@ -1,7 +1,7 @@
 from datetime import datetime
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from app.domain.enums.estados import (
     EstadoFabricacion,
@@ -33,6 +33,44 @@ class FabricacionRegistrada(BaseModel):
     estado: EstadoFabricacion
 
 
+class FabricacionUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    cantidad: int | None = Field(default=None, gt=0, strict=True)
+    especificaciones: dict[str, Any] | None = None
+    especificaciones_tecnicas: str | None = Field(default=None, min_length=1)
+    insumos_terceros: list[dict[str, Any]] | None = None
+    observaciones: str | None = Field(default=None, max_length=250)
+
+    @field_validator("especificaciones")
+    @classmethod
+    def especificaciones_dict_no_vacias(
+        cls, value: dict[str, Any] | None
+    ) -> dict[str, Any] | None:
+        if value is not None and not any(
+            item is not None and (not isinstance(item, str) or item.strip())
+            for item in value.values()
+        ):
+            raise ValueError("Las especificaciones técnicas son obligatorias")
+        return value
+
+    @field_validator("especificaciones_tecnicas")
+    @classmethod
+    def especificaciones_texto_no_vacias(cls, value: str | None) -> str | None:
+        if value is not None and not value.strip():
+            raise ValueError("Las especificaciones técnicas son obligatorias")
+        return value
+
+    @model_validator(mode="after")
+    def validar_cantidad_y_especificaciones_presentes(self) -> "FabricacionUpdate":
+        for field in ("cantidad", "especificaciones", "especificaciones_tecnicas"):
+            if field in self.model_fields_set and getattr(self, field) is None:
+                raise ValueError(f"{field} no puede ser nulo")
+        if not self.model_fields_set:
+            raise ValueError("Debe enviar al menos un campo modificable")
+        return self
+
+
 class FabricacionRead(BaseModel):
     model_config = ConfigDict(from_attributes=True)
     id: str
@@ -49,6 +87,16 @@ class FabricacionRead(BaseModel):
     sync_attempts: int
     especificaciones: dict[str, Any]
     insumos_terceros: list[dict[str, Any]]
+
+
+class InicioResult(FabricacionRead):
+    mensaje: str
+
+
+class ModificacionResult(BaseModel):
+    mensaje: str
+    id: str
+    estado: EstadoFabricacion
 
 
 class Faltante(BaseModel):

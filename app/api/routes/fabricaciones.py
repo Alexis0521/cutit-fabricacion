@@ -1,6 +1,6 @@
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Path, Query
+from fastapi import APIRouter, Depends, HTTPException, Path, Query
 from fastapi.responses import JSONResponse
 
 from app.api.dependencies import get_fabricacion_service
@@ -8,7 +8,10 @@ from app.application.schemas.fabricacion_schema import (
     FabricacionCreate,
     FabricacionRead,
     FabricacionRegistrada,
+    FabricacionUpdate,
     FormulaRead,
+    InicioResult,
+    ModificacionResult,
     ValidacionError,
     ValidacionResult,
 )
@@ -19,27 +22,80 @@ from app.domain.entities.fabricacion import Fabricacion
 
 router = APIRouter(prefix="/fabricaciones", tags=["Fabricaciones"])
 
-OrdenId = Annotated[str, Path(pattern=r"^ORD-\d{6,}$", description="Ej.: ORD-000123")]
+OrdenId = Annotated[
+    str,
+    Path(
+        pattern=(
+            r"^(?:ORD-\d{6,}|[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-"
+            r"[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$"
+        ),
+        description="Ej.: ORD-000123",
+    ),
+]
 
 
 @router.post("", response_model=FabricacionRegistrada, status_code=201)
 async def registrar(
     data: FabricacionCreate,
     service: FabricacionService = Depends(get_fabricacion_service),
-    _: dict = Depends(require_roles("FABRICANTE")),
+    usuario: dict = Depends(
+        require_roles("FABRICANTE", "GERENTE_FABRICACION")
+    ),
 ) -> FabricacionRegistrada:
+    fabricante_id = None
+    if usuario.get("role") == "FABRICANTE":
+        identidad_fabricante = usuario.get("sub")
+        if (
+            not isinstance(identidad_fabricante, str)
+            or not identidad_fabricante.strip()
+        ):
+            raise HTTPException(
+                status_code=403,
+                detail="El token no identifica al fabricante",
+            )
+        fabricante_id = identidad_fabricante
+
     try:
-        entity = await service.registrar(data)
+        entity = await service.registrar(data, fabricante_id=fabricante_id)
     except DomainError:
         raise
     except Exception as exc:
         raise DomainError(
             "La operación no pudo completarse, intente nuevamente más tarde", 500
         ) from exc
+
     return FabricacionRegistrada(
         mensaje="Orden de fabricación registrada correctamente",
         id=entity.id,
         estado=entity.estado,
+    )
+
+
+@router.patch("/{fabricacion_id}", response_model=ModificacionResult)
+def modificar(
+    fabricacion_id: OrdenId,
+    data: FabricacionUpdate,
+    service: FabricacionService = Depends(get_fabricacion_service),
+    _: dict = Depends(
+        require_roles("FABRICANTE", "GERENTE_FABRICACION")
+    ),
+) -> ModificacionResult:
+    try:
+        fabricacion = service.modificar(fabricacion_id, data)
+
+    except DomainError:
+        raise
+
+    except Exception as exc:
+        raise DomainError(
+            "La operación no pudo completarse, intente nuevamente más tarde",
+            500,
+        ) from exc
+
+    return ModificacionResult(
+        mensaje="Orden de fabricación modificada correctamente",
+        id=fabricacion.id,
+        estado=fabricacion.estado,
     )
 
 
@@ -86,10 +142,30 @@ async def validar(
     )
 
 
-@router.patch("/{fabricacion_id}/inicio", response_model=FabricacionRead)
-async def iniciar(fabricacion_id: OrdenId, service: FabricacionService = Depends(get_fabricacion_service),
-                  _: dict = Depends(require_roles("FABRICANTE", "GERENTE_FABRICACION"))) -> Fabricacion:
-    return await service.iniciar(fabricacion_id)
+@router.patch("/{fabricacion_id}/inicio", response_model=InicioResult)
+async def iniciar(
+    fabricacion_id: OrdenId,
+    service: FabricacionService = Depends(get_fabricacion_service),
+    usuario: dict = Depends(
+        require_roles("FABRICANTE", "GERENTE_FABRICACION")
+    ),
+) -> InicioResult:
+    try:
+        fabricacion = await service.iniciar(fabricacion_id, usuario)
+
+    except DomainError:
+        raise
+
+    except Exception as exc:
+        raise DomainError(
+            "La operación no pudo completarse, intente nuevamente más tarde",
+            500,
+        ) from exc
+
+    return InicioResult(
+        **FabricacionRead.model_validate(fabricacion).model_dump(),
+        mensaje="La orden quedó en producción",
+    )
 
 
 @router.get("/{fabricacion_id}/formula", response_model=FormulaRead)

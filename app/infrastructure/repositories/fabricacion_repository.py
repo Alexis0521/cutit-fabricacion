@@ -25,6 +25,9 @@ class FabricacionRepository:
             "tipo_producto": entity.tipo_producto,
             "cantidad": entity.cantidad,
             "observaciones": entity.observaciones,
+            "fabricante_id": entity.fabricante_id,
+            "especificaciones_tecnicas": entity.especificaciones_tecnicas,
+            "insumos_terceros": entity.insumos_terceros or [],
             "estado": entity.estado,
             "sincronizacion": entity.sincronizacion,
             "formula_version": entity.formula_version,
@@ -34,7 +37,6 @@ class FabricacionRepository:
             "closed_at": entity.closed_at,
             "sync_attempts": entity.sync_attempts,
             "especificaciones": entity.especificaciones,
-            "insumos_terceros": entity.insumos_terceros,
         }
         if model is None:
             model = FabricacionModel(id=entity.id, **data)
@@ -64,6 +66,8 @@ class FabricacionRepository:
             tipo_producto=model.tipo_producto,
             cantidad=model.cantidad,
             observaciones=model.observaciones,
+            fabricante_id=model.fabricante_id,
+            especificaciones_tecnicas=model.especificaciones_tecnicas,
             id=model.id,
             especificaciones=model.especificaciones or {},
             insumos_terceros=model.insumos_terceros or [],

@@ -56,7 +56,10 @@ def entorno(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(service_module, "MaterialesClient", lambda: materiales)
     anterior = app.dependency_overrides.copy()
     app.dependency_overrides[get_db] = get_db_test
-    app.dependency_overrides[current_user] = lambda: {"role": "FABRICANTE"}
+    app.dependency_overrides[current_user] = lambda: {
+        "role": "FABRICANTE",
+        "sub": "fab-1",
+    }
 
     yield TestClient(app), materiales, session_factory
 
@@ -160,26 +163,22 @@ def test_referencia_inexistente_devuelve_422(entorno):
 
 
 @pytest.mark.parametrize(
-    ("estado", "mensaje"),
+    "estado",
     [
-        ("BORRADOR", "La fórmula de la referencia aún no está aprobada"),
-        ("EVALUANDO_PATENTE", "La fórmula de la referencia aún no está aprobada"),
-        (
-            "RECHAZADA_POR_INFRACCION",
-            "La fórmula de la referencia fue rechazada por infracción de patente y no puede fabricarse",
-        ),
+        "BORRADOR",
+        "EVALUANDO_PATENTE",
+        "RECHAZADA_POR_INFRACCION",
     ],
 )
-def test_formula_no_aprobada_devuelve_409(entorno, estado, mensaje):
+def test_registro_no_infiere_formula_desde_respuesta_de_material(entorno, estado):
     client, materiales, session_factory = entorno
     materiales.resultado = {"id": "CAD-3/8-050", "formula": {"estado": estado}}
 
     response = client.post("/fabricaciones", json=PAYLOAD)
 
-    assert response.status_code == 409
-    assert response.json() == {"detail": mensaje}
+    assert response.status_code == 201
     with session_factory() as db:
-        assert db.query(FabricacionModel).count() == 0
+        assert db.query(FabricacionModel).count() == 1
 
 
 @pytest.mark.parametrize(
@@ -209,7 +208,9 @@ def test_error_inesperado_devuelve_500(entorno):
 
 def test_rol_sin_permiso_devuelve_403(entorno):
     client, _, _ = entorno
-    app.dependency_overrides[current_user] = lambda: {"role": "GERENTE_FABRICACION"}
+    app.dependency_overrides[current_user] = lambda: {
+        "role": "ENCARGADO_ENSAMBLE"
+    }
 
     response = client.post("/fabricaciones", json=PAYLOAD)
 
