@@ -190,3 +190,102 @@ async def test_notificaciones_expone_error_http(install_http_handler):
 
     with pytest.raises(httpx.HTTPStatusError):
         await NotificacionesClient().notificar("evento", {})
+
+
+@pytest.mark.anyio
+async def test_clientes_en_modo_mock(monkeypatch):
+    monkeypatch.setattr(settings, "external_mode", "mock")
+
+    assert await InventarioClient().consultar_disponibilidad("MP-1") == {
+        "disponible": 10000,
+        "unidadMedida": "g",
+    }
+    await InventarioClient().descontar("ORD-1", {"items": []}, 1)
+    assert await MaterialesClient().obtener_material("MAT-1") == {
+        "id": "MAT-1",
+        "estado": "ACTIVO",
+    }
+    formula = await MaterialesClient().obtener_formula("MAT-1")
+    assert formula["estado"] == "APROBADA"
+    await NotificacionesClient().notificar("evento", {})
+
+
+@pytest.mark.anyio
+async def test_inventario_rechaza_respuesta_que_no_es_lista(install_http_handler):
+    install_http_handler(lambda request: httpx.Response(200, json={"codigo": "MP-1"}))
+
+    with pytest.raises(TypeError, match="lista de artículos"):
+        await InventarioClient().consultar_disponibilidad("MP-1")
+
+
+@pytest.mark.anyio
+async def test_inventario_rechaza_codigo_repetido_en_catalogos(install_http_handler):
+    install_http_handler(
+        lambda request: httpx.Response(
+            200,
+            json=[{"codigo": "MP-1", "existencias": 10}],
+        )
+    )
+
+    with pytest.raises(ValueError, match="más de un tipo"):
+        await InventarioClient().consultar_disponibilidad("MP-1")
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("existencias", "unidad"),
+    [
+        (True, "g"),
+        (-1, "g"),
+        ("10", "g"),
+        (10, ""),
+        (10, 123),
+    ],
+)
+async def test_inventario_rechaza_existencias_o_unidad_invalidas(
+    install_http_handler,
+    existencias,
+    unidad,
+):
+    def handler(request):
+        if request.url.path.endswith("materias-primas"):
+            return httpx.Response(
+                200,
+                json=[{
+                    "codigo": "MP-1",
+                    "existencias": existencias,
+                    "unidadMedida": unidad,
+                }],
+            )
+        return httpx.Response(200, json=[])
+
+    install_http_handler(handler)
+
+    with pytest.raises(ValueError):
+        await InventarioClient().consultar_disponibilidad("MP-1")
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("referencia", "formula", "cantidad", "mensaje"),
+    [
+        ("", {"items": [{"codigo": "MP-1", "cantidad": 1}]}, 1, "1 a 30"),
+        ("ORD-1", None, 1, "fórmula"),
+        ("ORD-1", {}, 1, "lista de artículos"),
+        ("ORD-1", {"items": ["MP-1"]}, 1, "artículo inválido"),
+        ("ORD-1", {"items": [{"codigo": "", "cantidad": 1}]}, 1, "artículo inválido"),
+        ("ORD-1", {"items": [{"codigo": "MP-1", "cantidad": True}]}, 1, "artículo inválido"),
+        ("ORD-1", {"items": [{"codigo": "MP-1", "cantidad": -1}]}, 1, "artículo inválido"),
+    ],
+)
+async def test_inventario_salida_valida_referencia_formula_y_articulos(
+    monkeypatch,
+    referencia,
+    formula,
+    cantidad,
+    mensaje,
+):
+    monkeypatch.setattr(settings, "external_mode", "http")
+
+    with pytest.raises((TypeError, ValueError), match=mensaje):
+        await InventarioClient().descontar(referencia, formula, cantidad)
