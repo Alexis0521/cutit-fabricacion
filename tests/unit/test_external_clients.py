@@ -1,8 +1,10 @@
 import json
+import os
 from datetime import UTC, datetime
 
 import httpx
 import pytest
+from pydantic import SecretStr
 
 from app.core.config import settings
 from app.infrastructure.external.inventario_client import InventarioClient
@@ -185,11 +187,16 @@ async def test_inventario_no_acepta_respuesta_de_salida_distinta_de_201(
 
 
 @pytest.mark.anyio
-async def test_notificaciones_expone_error_http(install_http_handler):
+async def test_notificaciones_expone_error_http(install_http_handler, monkeypatch):
     install_http_handler(lambda request: httpx.Response(503))
+    monkeypatch.setattr(
+        settings,
+        "notificaciones_api_key",
+        SecretStr("test-notifications-key"),
+    )
 
     with pytest.raises(httpx.HTTPStatusError):
-        await NotificacionesClient().notificar("evento", {})
+        await NotificacionesClient().notificar("COND-1", "Condición urgente")
 
 
 @pytest.mark.anyio
@@ -207,7 +214,7 @@ async def test_clientes_en_modo_mock(monkeypatch):
     }
     formula = await MaterialesClient().obtener_formula("MAT-1")
     assert formula["estado"] == "APROBADA"
-    await NotificacionesClient().notificar("evento", {})
+    await NotificacionesClient().notificar("COND-1", "Condición urgente")
 
 
 @pytest.mark.anyio
@@ -289,3 +296,231 @@ async def test_inventario_salida_valida_referencia_formula_y_articulos(
 
     with pytest.raises((TypeError, ValueError), match=mensaje):
         await InventarioClient().descontar(referencia, formula, cantidad)
+
+
+@pytest.mark.anyio
+async def test_notificaciones_envia_condicion_urgente_con_api_key(install_http_handler, monkeypatch):
+    captured = []
+    install_http_handler(
+        lambda request: captured.append(request)
+        or httpx.Response(201, json={"id": "notification-id", "mensaje": "registrada"})
+    )
+    monkeypatch.setattr(
+        settings,
+        "notificaciones_api_key",
+        SecretStr("fabricacion-api-key"),
+    )
+    monkeypatch.setattr(
+        settings,
+        "notificaciones_base_url",
+        "https://3-147-227-180.sslip.io/",
+    )
+
+    response = await NotificacionesClient().notificar(
+        "COND-01",
+        "Parada de línea",
+    )
+
+    request = captured[0]
+    assert request.method == "POST"
+    assert str(request.url) == "https://3-147-227-180.sslip.io/notificaciones"
+    assert request.url.path == "/notificaciones"
+    assert request.headers["X-API-Key"] == "fabricacion-api-key"
+    assert json.loads(request.read()) == {
+        "tipo": "CONDICION_URGENTE",
+        "evento": "DETECTADA",
+        "codigoCondicion": "COND-01",
+        "descripcion": "Parada de línea",
+    }
+    assert response == {"id": "notification-id", "mensaje": "registrada"}
+
+
+@pytest.mark.anyio
+async def test_notificaciones_retorna_respuesta_de_alerta_ya_activa(
+    install_http_handler,
+    monkeypatch,
+):
+    install_http_handler(
+        lambda request: httpx.Response(
+            200,
+            json={
+                "id": "notification-id",
+                "duplicada": True,
+                "mensaje": "Ya existe una alerta activa para esta condición",
+            },
+        )
+    )
+    monkeypatch.setattr(
+        settings,
+        "notificaciones_api_key",
+        SecretStr("fabricacion-api-key"),
+    )
+
+    response = await NotificacionesClient().notificar(
+        "COND-01",
+        "Condición urgente",
+    )
+
+    assert response == {
+        "id": "notification-id",
+        "duplicada": True,
+        "mensaje": "Ya existe una alerta activa para esta condición",
+    }
+
+
+@pytest.mark.anyio
+async def test_notificaciones_consulta_estado_por_id_con_api_key(
+    install_http_handler,
+    monkeypatch,
+):
+    captured = []
+    notification_id = "0b6f1c7e-5f4e-4d62-9c1a-3f6d0f2f9a11"
+    expected = {
+        "id": notification_id,
+        "tipo": "STOCK_BAJO_PRODUCTO",
+        "datos": {"productoId": "CAD-1", "stockActual": 2, "stockMinimo": 10},
+    }
+    install_http_handler(
+        lambda request: captured.append(request) or httpx.Response(200, json=expected)
+    )
+    monkeypatch.setattr(
+        settings,
+        "notificaciones_api_key",
+        SecretStr("fabricacion-api-key"),
+    )
+    monkeypatch.setattr(
+        settings,
+        "notificaciones_base_url",
+        "https://3-147-227-180.sslip.io/",
+    )
+
+    response = await NotificacionesClient().obtener_estado(notification_id)
+
+    request = captured[0]
+    assert request.method == "GET"
+    assert request.url.path == f"/notificaciones/estado/{notification_id}"
+    assert request.headers["X-API-Key"] == "fabricacion-api-key"
+    assert response == expected
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("codigo_condicion", "descripcion", "evento"),
+    [
+        ("bad code", "Condición urgente", "DETECTADA"),
+        ("COND-01", " ", "DETECTADA"),
+        ("COND-01", "Condición urgente", "INVALIDO"),
+    ],
+)
+async def test_notificaciones_rechaza_datos_que_no_cumplen_hu_not_05(
+    install_http_handler,
+    monkeypatch,
+    codigo_condicion,
+    descripcion,
+    evento,
+):
+    requests = []
+    install_http_handler(
+        lambda request: requests.append(request) or httpx.Response(201, json={})
+    )
+    monkeypatch.setattr(
+        settings,
+        "notificaciones_api_key",
+        SecretStr("fabricacion-api-key"),
+    )
+
+    with pytest.raises(ValueError):
+        await NotificacionesClient().notificar(codigo_condicion, descripcion, evento)
+
+    assert requests == []
+
+
+@pytest.mark.anyio
+async def test_notificaciones_registra_callback_y_guarda_secreto_en_entorno(
+    install_http_handler,
+    monkeypatch,
+):
+    captured = []
+    secret = "s" * 40
+    install_http_handler(
+        lambda request: captured.append(request)
+        or httpx.Response(
+            201,
+            json={
+                "id": 1,
+                "url": "https://fabricacion.example.com/notificaciones/callbacks",
+                "secreto": secret,
+            },
+        )
+    )
+    monkeypatch.setattr(
+        settings,
+        "notificaciones_api_key",
+        SecretStr("fabricacion-api-key"),
+    )
+    monkeypatch.setattr(settings, "notificaciones_callback_secret", SecretStr(""))
+    monkeypatch.delenv("NOTIFICACIONES_CALLBACK_SECRET", raising=False)
+
+    response = await NotificacionesClient().registrar_callback(
+        "https://fabricacion.example.com/notificaciones/callbacks"
+    )
+
+    request = captured[0]
+    assert request.method == "PUT"
+    assert request.url.path == "/notificaciones/callbacks"
+    assert request.headers["X-API-Key"] == "fabricacion-api-key"
+    assert json.loads(request.read()) == {
+        "url": "https://fabricacion.example.com/notificaciones/callbacks"
+    }
+    assert settings.notificaciones_callback_secret.get_secret_value() == secret
+    assert os.environ["NOTIFICACIONES_CALLBACK_SECRET"] == secret
+    assert response is not None
+    assert "secreto" not in response
+
+
+@pytest.mark.anyio
+async def test_notificaciones_no_registra_callback_con_url_no_https(install_http_handler):
+    requests = []
+    install_http_handler(
+        lambda request: requests.append(request) or httpx.Response(201, json={})
+    )
+
+    with pytest.raises(ValueError, match="HTTPS"):
+        await NotificacionesClient().registrar_callback(
+            "http://fabricacion.example.com/notificaciones/callbacks"
+        )
+
+    assert requests == []
+
+
+@pytest.mark.anyio
+async def test_notificaciones_sin_api_key_falla_sin_enviar_peticion(
+    install_http_handler,
+    monkeypatch,
+):
+    requests = []
+    install_http_handler(
+        lambda request: requests.append(request) or httpx.Response(201, json={})
+    )
+    monkeypatch.setattr(settings, "notificaciones_api_key", SecretStr(""))
+
+    with pytest.raises(RuntimeError, match="NOTIFICACIONES_API_KEY"):
+        await NotificacionesClient().notificar("COND-01", "Condición urgente")
+
+    assert requests == []
+
+
+@pytest.mark.anyio
+async def test_notificaciones_expone_error_de_conexion(install_http_handler, monkeypatch):
+    def handler(request):
+        raise httpx.ConnectError("notifications unavailable", request=request)
+
+    install_http_handler(handler)
+    monkeypatch.setattr(
+        settings,
+        "notificaciones_api_key",
+        SecretStr("fabricacion-api-key"),
+    )
+
+    with pytest.raises(httpx.ConnectError):
+        await NotificacionesClient().notificar("COND-01", "Condición urgente")

@@ -1,5 +1,6 @@
 import math
 from decimal import Decimal
+from uuid import UUID
 
 import httpx
 from sqlalchemy.orm import Session
@@ -18,9 +19,13 @@ from app.domain.validators import (
 )
 from app.infrastructure.external.inventario_client import InventarioClient
 from app.infrastructure.external.materiales_client import MaterialesClient
+from app.infrastructure.external.notificaciones_client import NotificacionesClient
 from app.infrastructure.repositories.fabricacion_repository import FabricacionRepository
 
 MSG_MATERIALES_NO_DISPONIBLE = "El módulo de Materiales no está disponible por el momento"
+MSG_NOTIFICACIONES_NO_DISPONIBLE = (
+    "El módulo de Notificaciones no está disponible por el momento"
+)
 
 
 class FabricacionService:
@@ -28,6 +33,62 @@ class FabricacionService:
         self.repo = FabricacionRepository(db)
         self.materiales = MaterialesClient()
         self.inventario = InventarioClient()
+        self.notificaciones = NotificacionesClient()
+
+    async def registrar_desde_notificacion(
+        self, notificacion_id: UUID
+    ) -> Fabricacion:
+        try:
+            notificacion = await self.notificaciones.obtener_estado(
+                str(notificacion_id)
+            )
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code == 404:
+                try:
+                    error = exc.response.json()
+                except ValueError:
+                    error = None
+                if (
+                    isinstance(error, dict)
+                    and error.get("mensaje") == "Notificación no encontrada"
+                ):
+                    raise DomainError("Notificación no encontrada", 404) from exc
+            raise DomainError(MSG_NOTIFICACIONES_NO_DISPONIBLE, 503) from exc
+        except (httpx.HTTPError, TypeError, ValueError, RuntimeError) as exc:
+            raise DomainError(MSG_NOTIFICACIONES_NO_DISPONIBLE, 503) from exc
+
+        if not isinstance(notificacion, dict):
+            raise DomainError(MSG_NOTIFICACIONES_NO_DISPONIBLE, 503)
+
+        try:
+            respuesta_id = UUID(str(notificacion.get("id")))
+        except (ValueError, TypeError, AttributeError) as exc:
+            raise DomainError(MSG_NOTIFICACIONES_NO_DISPONIBLE, 503) from exc
+        if respuesta_id != notificacion_id:
+            raise DomainError(MSG_NOTIFICACIONES_NO_DISPONIBLE, 503)
+
+        if notificacion.get("tipo") != "STOCK_BAJO_PRODUCTO":
+            raise DomainError(
+                "La notificación no corresponde a una alerta de bajo stock de producto",
+                422,
+            )
+
+        datos = notificacion.get("datos")
+        if not isinstance(datos, dict):
+            datos = {}
+        raise DomainError(
+            "No fue posible obtener los datos de la orden desde la notificación",
+            422,
+            {
+                "datosDisponibles": sorted(datos),
+                "datosRequeridos": [
+                    "tipo de producto",
+                    "referencia de Materiales",
+                    "cantidad a fabricar",
+                    "especificaciones técnicas",
+                ],
+            },
+        )
 
     async def registrar(
         self,

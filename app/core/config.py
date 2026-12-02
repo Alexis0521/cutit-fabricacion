@@ -1,3 +1,4 @@
+from pydantic import SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -13,6 +14,9 @@ class Settings(BaseSettings):
     external_timeout_seconds: float = 5
     external_mode: str = "mock"
     callback_api_key: str
+    notificaciones_api_key: SecretStr = SecretStr("")
+    notificaciones_callback_secret: SecretStr = SecretStr("")
+    fabricacion_callback_url: str = ""
     api_host: str = "0.0.0.0"
     api_port: int
 
