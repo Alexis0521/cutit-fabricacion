@@ -1,6 +1,6 @@
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 
-from sqlalchemy import JSON, DateTime, Integer, String, Text
+from sqlalchemy import JSON, Date, DateTime, Integer, String, Text
 from sqlalchemy import Enum as SAEnum
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -33,6 +33,8 @@ class FabricacionModel(Base):
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     closed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     sync_attempts: Mapped[int] = mapped_column(Integer, default=0)
+    cantidad_producida: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    fecha_cierre: Mapped[date | None] = mapped_column(Date, nullable=True)
     especificaciones: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
 
 

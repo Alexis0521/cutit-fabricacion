@@ -1,26 +1,40 @@
 import math
+from datetime import UTC, date, datetime, timedelta, timezone
 from decimal import Decimal
 
 import httpx
 from sqlalchemy.orm import Session
 
 from app.application.schemas.fabricacion_schema import (
+    CierreCreate,
     FabricacionCreate,
     FabricacionUpdate,
 )
+from app.core.config import settings
 from app.core.exceptions import DomainError
 from app.domain.entities.fabricacion import Fabricacion
 from app.domain.enums.estados import EstadoFabricacion
 from app.domain.validators import (
+    MSG_ORDEN_NO_ENCONTRADA,
     MSG_REFERENCIA_INVALIDA,
+    validar_datos_cierre,
     validar_datos_registro,
-    validar_formula_aprobada,
 )
-from app.infrastructure.external.inventario_client import InventarioClient
+from app.infrastructure.external.inventario_client import (
+    InventarioClient,
+    InventarioNoConfirmoError,
+)
 from app.infrastructure.external.materiales_client import MaterialesClient
 from app.infrastructure.repositories.fabricacion_repository import FabricacionRepository
 
 MSG_MATERIALES_NO_DISPONIBLE = "El módulo de Materiales no está disponible por el momento"
+MSG_INVENTARIO_NO_DISPONIBLE = "El módulo de Inventario no está disponible por el momento"
+
+
+def _hoy() -> date:
+    """Fecha actual de negocio (UTC-5 por defecto, sin horario de verano)."""
+    zona = timezone(timedelta(hours=settings.utc_offset_hours))
+    return datetime.now(UTC).astimezone(zona).date()
 
 
 class FabricacionService:
@@ -44,11 +58,8 @@ class FabricacionService:
             data.observaciones,
             exigir_especificaciones=not desde_notificacion,
         )
-        material = await self._consultar_material(datos.referencia_material)
-        formula = material.get("formula")
-        validar_formula_aprobada(
-            formula.get("estado") if isinstance(formula, dict) else None
-        )
+        material_id = self._material_id(datos.referencia_material)
+        await self._consultar_material(material_id)
         entity = Fabricacion(
             referencia_material=datos.referencia_material,
             tipo_producto=datos.tipo_producto,
@@ -67,9 +78,13 @@ class FabricacionService:
             if exc.response.status_code == 404:
                 raise DomainError(MSG_REFERENCIA_INVALIDA, 422) from exc
             raise DomainError(MSG_MATERIALES_NO_DISPONIBLE, 503) from exc
-        except (httpx.HTTPError, ValueError) as exc:
+        except (httpx.HTTPError, TypeError, ValueError) as exc:
             raise DomainError(MSG_MATERIALES_NO_DISPONIBLE, 503) from exc
-        if not isinstance(material, dict):
+        if (
+            not isinstance(material, dict)
+            or not isinstance(material.get("id"), str)
+            or not material["id"].strip()
+        ):
             raise DomainError(MSG_MATERIALES_NO_DISPONIBLE, 503)
         return material
 
@@ -85,6 +100,12 @@ class FabricacionService:
         if entity.estado != EstadoFabricacion.REGISTRADA:
             raise DomainError(
                 "Solo se pueden validar órdenes en estado Registrada",
+                409,
+            )
+
+        if entity.insumos_terceros:
+            raise DomainError(
+                "No se pueden validar insumos de terceros sin su código de artículo en Inventario",
                 409,
             )
 
@@ -131,11 +152,24 @@ class FabricacionService:
                         isinstance(disponible, float)
                         and not math.isfinite(disponible)
                     )
-                    or stock.get("unidadMedida") != unidad
+                    or (
+                        stock.get("unidadMedida") is not None
+                        and stock.get("unidadMedida") != unidad
+                    )
                 ):
                     raise ValueError("Existencias o unidad inválidas")
 
-            except (httpx.HTTPError, ValueError, AttributeError) as exc:
+            except httpx.HTTPStatusError as exc:
+                if exc.response.status_code == 404:
+                    raise DomainError(
+                        f"El insumo {codigo} no existe en Inventario",
+                        409,
+                    ) from exc
+                raise DomainError(
+                    "El módulo de Inventario no está disponible por el momento",
+                    503,
+                ) from exc
+            except (httpx.HTTPError, TypeError, ValueError, AttributeError) as exc:
                 raise DomainError(
                     "El módulo de Inventario no está disponible por el momento",
                     503,
@@ -229,8 +263,9 @@ class FabricacionService:
             )
 
         try:
+            formula_id = self._formula_id(entity.referencia_material)
             formula = await self.materiales.obtener_formula(
-                entity.referencia_material
+                formula_id
             )
         except httpx.HTTPStatusError as exc:
             if exc.response.status_code == 404:
@@ -244,7 +279,7 @@ class FabricacionService:
                 503,
             ) from exc
 
-        except httpx.HTTPError as exc:
+        except (httpx.HTTPError, TypeError, ValueError) as exc:
             raise DomainError(
                 "El módulo de Materiales no está disponible por el momento",
                 503,
@@ -257,8 +292,9 @@ class FabricacionService:
         entity = self._get(fabricacion_id)
 
         try:
+            formula_id = self._formula_id(entity.referencia_material)
             formula = await self.materiales.obtener_formula(
-                entity.referencia_material
+                formula_id
             )
 
         except httpx.HTTPStatusError as exc:
@@ -272,7 +308,7 @@ class FabricacionService:
                 503
             ) from exc
 
-        except Exception as exc:
+        except (httpx.HTTPError, TypeError, ValueError) as exc:
             raise DomainError(
                 "El módulo de Materiales no está disponible por el momento",
                 503,
@@ -330,28 +366,50 @@ class FabricacionService:
             "insumos": insumos
         }
 
-    async def cerrar(self, fabricacion_id: str) -> Fabricacion:
-        entity = self._get(fabricacion_id)
-        entity.cerrar()
+    async def cerrar(self, fabricacion_id: str, data: CierreCreate | None = None) -> Fabricacion:
+        """HU_CSFAB_02: cierre irreversible + reporte a Inventario.
+
+        El cierre se persiste *antes* de llamar a Inventario, de modo que un fallo de
+        sincronización nunca pierde la información del cierre.
+        """
+        entity = self._get_orden(fabricacion_id)
+        entity.asegurar_en_proceso()
+        data = data or CierreCreate()
+        datos = validar_datos_cierre(
+            data.cantidad_producida, data.fecha_cierre, entity.cantidad, _hoy()
+        )
+        entity.cerrar(datos.cantidad_producida, datos.fecha_cierre)
         self.repo.save(entity)
-        try:
-            await self.inventario.descontar(
-                str(entity.id), entity.referencia_material, entity.formula_snapshot, entity.cantidad
-            )
-            entity.marcar_cerrada()
-        except httpx.HTTPError:
-            entity.marcar_no_sincronizada()
+        await self._reportar_a_inventario(entity)
         return self.repo.save(entity)
 
     async def sincronizar(self, fabricacion_id: str) -> Fabricacion:
-        entity = self._get(fabricacion_id)
-        if entity.sincronizacion.value != "No Sincronizado":
-            raise DomainError("La orden no requiere sincronización", 409)
-        await self.inventario.descontar(
-            str(entity.id), entity.referencia_material, entity.formula_snapshot, entity.cantidad
-        )
-        entity.marcar_cerrada()
-        return self.repo.save(entity)
+        entity = self._get_orden(fabricacion_id)
+        entity.preparar_reintento_sincronizacion()
+        confirmado = await self._reportar_a_inventario(entity)
+        self.repo.save(entity)
+        if not confirmado:
+            raise DomainError(MSG_INVENTARIO_NO_DISPONIBLE, 503)
+        return entity
+
+    async def _reportar_a_inventario(self, entity: Fabricacion) -> bool:
+        """Envía el cierre a Inventario y deja la orden Sincronizado / No Sincronizado."""
+        if entity.cantidad_producida is None or entity.fecha_cierre is None:
+            raise DomainError("La orden no tiene datos de cierre para sincronizar", 409)
+        try:
+            await self.inventario.registrar_cierre_fabricacion(
+                referencia_fabricacion=entity.id,
+                tipo_producto=entity.tipo_producto.value,
+                referencia_producto=entity.referencia_material,
+                cantidad_producida=entity.cantidad_producida,
+                fecha_cierre=entity.fecha_cierre,
+                insumos_terceros=entity.insumos_terceros,
+            )
+        except (httpx.HTTPError, InventarioNoConfirmoError):
+            entity.marcar_no_sincronizada()
+            return False
+        entity.marcar_sincronizada()
+        return True
 
     def obtener(self, fabricacion_id: str) -> Fabricacion:
         return self._get(fabricacion_id)
@@ -359,8 +417,32 @@ class FabricacionService:
     def listar(self, page: int, estado: str | None) -> list[Fabricacion]:
         return self.repo.list((page - 1) * 20, 20, estado)
 
+    def _get_orden(self, fabricacion_id: str) -> Fabricacion:
+        entity = self.repo.get(fabricacion_id)
+        if entity is None:
+            raise DomainError(MSG_ORDEN_NO_ENCONTRADA, 404)
+        return entity
+
     def _get(self, fabricacion_id: str) -> Fabricacion:
         entity = self.repo.get(fabricacion_id)
         if entity is None:
             raise DomainError("Fabricación no encontrada", 404)
         return entity
+
+    @staticmethod
+    def _formula_id(referencia_producto: str) -> str:
+        if settings.external_mode != "mock":
+            raise DomainError(
+                "Materiales debe confirmar cómo se obtiene el ID de fórmula a partir de referenciaProducto",
+                503,
+            )
+        return referencia_producto
+
+    @staticmethod
+    def _material_id(referencia_producto: str) -> str:
+        if settings.external_mode != "mock":
+            raise DomainError(
+                "Materiales debe confirmar si referenciaProducto es el ID del material o su SKU",
+                503,
+            )
+        return referencia_producto

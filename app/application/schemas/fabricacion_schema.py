@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import date, datetime
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -134,3 +134,33 @@ class InsumoFormula(BaseModel):
 class FormulaRead(BaseModel):
     referenciaProducto: str
     insumos: list[InsumoFormula]
+
+
+class CierreCreate(BaseModel):
+    """Entrada de POST /fabricaciones/{id}/cierre (HU_CSFAB_02).
+
+    Permisivo a propósito: las reglas y mensajes exactos (422) viven en
+    `app.domain.validators.validar_datos_cierre`.
+    """
+
+    model_config = ConfigDict(populate_by_name=True)
+
+    cantidad_producida: Any = Field(default=None, alias="cantidadProducida")
+    fecha_cierre: Any = Field(default=None, alias="fechaCierre")
+
+
+class CierreResult(BaseModel):
+    mensaje: str
+    id: str
+    estado: EstadoFabricacion
+    sincronizacion: EstadoSincronizacion
+    cantidadProducida: int | None
+    fechaCierre: date | None
+    fechaRegistro: datetime | None
+
+
+class SincronizacionResult(BaseModel):
+    mensaje: str
+    id: str
+    estado: EstadoFabricacion
+    sincronizacion: EstadoSincronizacion

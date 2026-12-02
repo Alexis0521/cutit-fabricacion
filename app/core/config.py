@@ -12,6 +12,9 @@ class Settings(BaseSettings):
     notificaciones_base_url: str
     external_timeout_seconds: float = 5
     external_mode: str = "mock"
+    inventario_api_key: str = ""
+    inventario_api_key_header: str = "X-API-Key"
+    utc_offset_hours: int = -5
     callback_api_key: str
     api_host: str = "0.0.0.0"
     api_port: int
