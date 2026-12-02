@@ -1,5 +1,6 @@
 from datetime import datetime
 from typing import Any
+from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -117,12 +118,10 @@ class ValidacionError(BaseModel):
     faltantes: list[Faltante] | None = None
 
 
-class NotificacionCreate(BaseModel):
-    referencia_material: str
-    tipo_producto: TipoProducto
-    cantidad: int = Field(gt=0)
-    observaciones: str | None = Field(default="Reposición por alerta de stock", max_length=250)
-    especificaciones: dict[str, Any] = Field(default_factory=dict)
+class NotificacionFabricacionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+    notificacion_id: UUID = Field(alias="notificacionId")
 
 class InsumoFormula(BaseModel):
     codigoMaterial: str

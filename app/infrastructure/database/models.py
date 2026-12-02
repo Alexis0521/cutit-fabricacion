@@ -42,3 +42,13 @@ class SecuenciaOrdenModel(Base):
     __tablename__ = "fabricaciones_secuencia"
 
     numero: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+
+
+class NotificacionCallbackModel(Base):
+    __tablename__ = "notificaciones_callbacks_recibidas"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    payload: Mapped[dict] = mapped_column(JSON, nullable=False)
+    received_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=lambda: datetime.now(UTC), nullable=False
+    )
