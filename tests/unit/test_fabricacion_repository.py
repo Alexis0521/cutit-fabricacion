@@ -58,6 +58,8 @@ def test_repository_persists_cierre_fields():
             entity = repository.save(entity)
             entity.cerrar(3, date(2026, 10, 20))
             entity.marcar_no_sincronizada()
+            entity.inventario_ingreso_confirmado = True
+            entity.inventario_salida_pendiente = [{"codigo": "MP-00002", "cantidad": 2.5}]
             repository.save(entity)
 
             loaded = repository.get(entity.id)
@@ -68,5 +70,7 @@ def test_repository_persists_cierre_fields():
         assert loaded.cantidad_producida == 3
         assert loaded.fecha_cierre == date(2026, 10, 20)
         assert loaded.closed_at is not None
+        assert loaded.inventario_ingreso_confirmado is True
+        assert loaded.inventario_salida_pendiente == [{"codigo": "MP-00002", "cantidad": 2.5}]
     finally:
         engine.dispose()

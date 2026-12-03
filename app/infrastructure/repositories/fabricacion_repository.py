@@ -38,6 +38,8 @@ class FabricacionRepository:
             "sync_attempts": entity.sync_attempts,
             "cantidad_producida": entity.cantidad_producida,
             "fecha_cierre": entity.fecha_cierre,
+            "inventario_ingreso_confirmado": entity.inventario_ingreso_confirmado,
+            "inventario_salida_pendiente": entity.inventario_salida_pendiente,
             "especificaciones": entity.especificaciones,
         }
         if model is None:
@@ -84,4 +86,6 @@ class FabricacionRepository:
         entity.sync_attempts = model.sync_attempts
         entity.cantidad_producida = model.cantidad_producida
         entity.fecha_cierre = model.fecha_cierre
+        entity.inventario_ingreso_confirmado = bool(model.inventario_ingreso_confirmado)
+        entity.inventario_salida_pendiente = model.inventario_salida_pendiente
         return entity

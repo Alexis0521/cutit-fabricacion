@@ -1,6 +1,7 @@
 import math
 from datetime import UTC, date, datetime, timedelta, timezone
 from decimal import Decimal
+from typing import Any
 
 import httpx
 from sqlalchemy.orm import Session
@@ -29,6 +30,21 @@ from app.infrastructure.repositories.fabricacion_repository import FabricacionRe
 
 MSG_MATERIALES_NO_DISPONIBLE = "El módulo de Materiales no está disponible por el momento"
 MSG_INVENTARIO_NO_DISPONIBLE = "El módulo de Inventario no está disponible por el momento"
+MAX_LINEAS_SALIDA = 50  # límite de líneas por solicitud en POST /inventario/salidas/fabricacion
+_ERRORES_INVENTARIO = (httpx.HTTPError, InventarioNoConfirmoError)
+
+
+def _numero(valor: Decimal) -> int | float:
+    return int(valor) if valor == valor.to_integral_value() else float(valor)
+
+
+def _lineas_rechazadas(lote: list[dict[str, Any]], rechazadas: list[str]) -> list[dict[str, Any]]:
+    """Líneas del lote que Inventario rechazó (identificadas por su código en el mensaje).
+
+    Si los mensajes no mencionan ningún código se conserva todo el lote como pendiente.
+    """
+    texto = " ".join(rechazadas)
+    return [linea for linea in lote if linea["codigo"] in texto] or lote
 
 
 def _hoy() -> date:
@@ -88,9 +104,7 @@ class FabricacionService:
             raise DomainError(MSG_MATERIALES_NO_DISPONIBLE, 503)
         return material
 
-    async def validar(
-        self, fabricacion_id: str
-        ) -> tuple[Fabricacion, list[dict]]:
+    async def validar(self, fabricacion_id: str) -> tuple[Fabricacion, list[dict]]:
 
         entity = self.repo.get(fabricacion_id)
 
@@ -118,10 +132,7 @@ class FabricacionService:
             codigo = insumo["codigoMaterial"]
             unidad = insumo["unidadMedida"]
 
-            requerido = (
-                Decimal(str(insumo["cantidadPorUnidad"]))
-                * entity.cantidad
-            )
+            requerido = Decimal(str(insumo["cantidadPorUnidad"])) * entity.cantidad
 
             clave = (codigo, unidad)
 
@@ -136,11 +147,8 @@ class FabricacionService:
             requerimientos[clave] = total
 
         for (codigo, unidad), requerido in requerimientos.items():
-
             try:
-                stock = await self.inventario.consultar_disponibilidad(
-                    codigo
-                )
+                stock = await self.inventario.consultar_disponibilidad(codigo)
 
                 disponible = stock.get("disponible")
 
@@ -148,10 +156,7 @@ class FabricacionService:
                     isinstance(disponible, bool)
                     or not isinstance(disponible, (int, float))
                     or disponible < 0
-                    or (
-                        isinstance(disponible, float)
-                        and not math.isfinite(disponible)
-                    )
+                    or (isinstance(disponible, float) and not math.isfinite(disponible))
                     or (
                         stock.get("unidadMedida") is not None
                         and stock.get("unidadMedida") != unidad
@@ -178,12 +183,14 @@ class FabricacionService:
             disponible_decimal = Decimal(str(disponible))
 
             if disponible_decimal < requerido:
-                faltantes.append({
-                    "codigoMaterial": codigo,
-                    "requerido": float(requerido),
-                    "disponible": float(disponible_decimal),
-                    "faltante": float(requerido - disponible_decimal),
-                })
+                faltantes.append(
+                    {
+                        "codigoMaterial": codigo,
+                        "requerido": float(requerido),
+                        "disponible": float(disponible_decimal),
+                        "faltante": float(requerido - disponible_decimal),
+                    }
+                )
 
         if faltantes:
             return entity, faltantes
@@ -213,8 +220,7 @@ class FabricacionService:
             raise DomainError("Debe enviar al menos un campo modificable", 422)
 
         requiere_revalidacion = any(
-            campo in cambios
-            and getattr(entity, campo) != cambios[campo]
+            campo in cambios and getattr(entity, campo) != cambios[campo]
             for campo in (
                 "cantidad",
                 "especificaciones",
@@ -226,26 +232,18 @@ class FabricacionService:
         for campo, valor in cambios.items():
             setattr(entity, campo, valor)
 
-        if (
-            entity.estado == EstadoFabricacion.VALIDADA
-            and requiere_revalidacion
-        ):
+        if entity.estado == EstadoFabricacion.VALIDADA and requiere_revalidacion:
             entity.estado = EstadoFabricacion.REGISTRADA
 
         return self.repo.save(entity)
 
-    async def iniciar(
-        self, fabricacion_id: str, usuario: dict[str, object]
-    ) -> Fabricacion:
+    async def iniciar(self, fabricacion_id: str, usuario: dict[str, object]) -> Fabricacion:
         entity = self._get(fabricacion_id)
 
         rol = usuario.get("role")
         if rol == "FABRICANTE":
             usuario_id = usuario.get("sub")
-            if (
-                not isinstance(usuario_id, str)
-                or usuario_id != entity.fabricante_id
-            ):
+            if not isinstance(usuario_id, str) or usuario_id != entity.fabricante_id:
                 raise DomainError(
                     "Solo el fabricante asignado puede iniciar esta orden",
                     403,
@@ -264,9 +262,7 @@ class FabricacionService:
 
         try:
             formula_id = self._formula_id(entity.referencia_material)
-            formula = await self.materiales.obtener_formula(
-                formula_id
-            )
+            formula = await self.materiales.obtener_formula(formula_id)
         except httpx.HTTPStatusError as exc:
             if exc.response.status_code == 404:
                 raise DomainError(
@@ -293,19 +289,14 @@ class FabricacionService:
 
         try:
             formula_id = self._formula_id(entity.referencia_material)
-            formula = await self.materiales.obtener_formula(
-                formula_id
-            )
+            formula = await self.materiales.obtener_formula(formula_id)
 
         except httpx.HTTPStatusError as exc:
             if exc.response.status_code == 404:
-                raise DomainError(
-                    "No existe una fórmula para esa referencia", 404
-                ) from exc
+                raise DomainError("No existe una fórmula para esa referencia", 404) from exc
 
             raise DomainError(
-                "El módulo de Materiales no está disponible por el momento",
-                503
+                "El módulo de Materiales no está disponible por el momento", 503
             ) from exc
 
         except (httpx.HTTPError, TypeError, ValueError) as exc:
@@ -315,9 +306,7 @@ class FabricacionService:
             ) from exc
 
         if not formula:
-            raise DomainError(
-                "No existe una fórmula para esa referencia", 404
-            )
+            raise DomainError("No existe una fórmula para esa referencia", 404)
 
         if not isinstance(formula, dict):
             raise DomainError("La fórmula está incompleta", 409)
@@ -331,7 +320,6 @@ class FabricacionService:
         insumos = []
 
         for insumo in items:
-
             if not isinstance(insumo, dict):
                 raise DomainError("La fórmula está incompleta", 409)
 
@@ -347,24 +335,20 @@ class FabricacionService:
                 isinstance(cantidad, bool)
                 or not isinstance(cantidad, (int, float))
                 or cantidad <= 0
-                or (
-                    isinstance(cantidad, float)
-                    and not math.isfinite(cantidad)
-                )
+                or (isinstance(cantidad, float) and not math.isfinite(cantidad))
             ):
                 raise DomainError("La fórmula está incompleta", 409)
 
-            insumos.append({
-                "codigoMaterial": insumo["codigo"],
-                "descripcion": insumo["descripcion"],
-                "cantidadPorUnidad": cantidad,
-                "unidadMedida": insumo["unidad"]
-            })
+            insumos.append(
+                {
+                    "codigoMaterial": insumo["codigo"],
+                    "descripcion": insumo["descripcion"],
+                    "cantidadPorUnidad": cantidad,
+                    "unidadMedida": insumo["unidad"],
+                }
+            )
 
-        return {
-            "referenciaProducto": entity.referencia_material,
-            "insumos": insumos
-        }
+        return {"referenciaProducto": entity.referencia_material, "insumos": insumos}
 
     async def cerrar(self, fabricacion_id: str, data: CierreCreate | None = None) -> Fabricacion:
         """HU_CSFAB_02: cierre irreversible + reporte a Inventario.
@@ -393,23 +377,104 @@ class FabricacionService:
         return entity
 
     async def _reportar_a_inventario(self, entity: Fabricacion) -> bool:
-        """Envía el cierre a Inventario y deja la orden Sincronizado / No Sincronizado."""
-        if entity.cantidad_producida is None or entity.fecha_cierre is None:
+        """Envía el cierre a Inventario: 1) ingreso del producto terminado y 2) descuentos.
+
+        Son dos operaciones independientes en Inventario. El progreso se guarda en la orden
+        (`inventario_ingreso_confirmado`, `inventario_salida_pendiente`) para que un reintento
+        solo envíe lo que falta y nunca duplique existencias ya registradas.
+        """
+        cantidad, fecha = entity.cantidad_producida, entity.fecha_cierre
+        if cantidad is None or fecha is None:
             raise DomainError("La orden no tiene datos de cierre para sincronizar", 409)
-        try:
-            await self.inventario.registrar_cierre_fabricacion(
-                referencia_fabricacion=entity.id,
-                tipo_producto=entity.tipo_producto.value,
-                referencia_producto=entity.referencia_material,
-                cantidad_producida=entity.cantidad_producida,
-                fecha_cierre=entity.fecha_cierre,
-                insumos_terceros=entity.insumos_terceros,
-            )
-        except (httpx.HTTPError, InventarioNoConfirmoError):
+
+        confirmado = await self._reportar_ingreso(entity, cantidad, fecha)
+        if confirmado:
+            confirmado = await self._reportar_salida(entity, cantidad, fecha)
+        if confirmado:
+            entity.marcar_sincronizada()
+        else:
             entity.marcar_no_sincronizada()
+        return confirmado
+
+    async def _reportar_ingreso(self, entity: Fabricacion, cantidad: int, fecha: date) -> bool:
+        if entity.inventario_ingreso_confirmado:
+            return True
+        try:
+            await self.inventario.registrar_ingreso_fabricacion(
+                referencia_fabricacion=entity.id,
+                codigo_producto=entity.referencia_material,
+                cantidad=cantidad,
+                fecha=fecha,
+            )
+        except _ERRORES_INVENTARIO:
             return False
-        entity.marcar_sincronizada()
+        entity.inventario_ingreso_confirmado = True
+        self.repo.save(entity)
         return True
+
+    async def _reportar_salida(self, entity: Fabricacion, cantidad: int, fecha: date) -> bool:
+        pendientes = entity.inventario_salida_pendiente
+        if pendientes is None:
+            try:
+                pendientes = await self._calcular_lineas_salida(entity, cantidad)
+            except _ERRORES_INVENTARIO:
+                return False
+            entity.inventario_salida_pendiente = pendientes
+            self.repo.save(entity)
+
+        restantes: list[dict[str, Any]] = []
+        completo = True
+        for inicio in range(0, len(pendientes), MAX_LINEAS_SALIDA):
+            lote = pendientes[inicio : inicio + MAX_LINEAS_SALIDA]
+            if not completo:
+                restantes.extend(lote)
+                continue
+            try:
+                rechazadas = await self.inventario.registrar_salida_fabricacion(
+                    referencia_fabricacion=entity.id, fecha=fecha, lineas=lote
+                )
+            except _ERRORES_INVENTARIO:
+                completo = False
+                restantes.extend(lote)
+                continue
+            if rechazadas:
+                completo = False
+                restantes.extend(_lineas_rechazadas(lote, rechazadas))
+
+        if restantes != pendientes:
+            entity.inventario_salida_pendiente = restantes
+            self.repo.save(entity)
+        return completo
+
+    async def _calcular_lineas_salida(
+        self, entity: Fabricacion, cantidad_producida: int
+    ) -> list[dict[str, Any]]:
+        """Líneas de descuento: fórmula x cantidad producida + insumos de terceros declarados."""
+        acumulado: dict[str, Decimal] = {}
+
+        snapshot = entity.formula_snapshot or {}
+        items = snapshot.get("items") if isinstance(snapshot, dict) else None
+        for item in items if isinstance(items, list) else []:
+            codigo = item.get("codigo") if isinstance(item, dict) else None
+            por_unidad = item.get("cantidad") if isinstance(item, dict) else None
+            if (
+                not isinstance(codigo, str)
+                or isinstance(por_unidad, bool)
+                or not isinstance(por_unidad, (int, float))
+            ):
+                raise InventarioNoConfirmoError("La fórmula de la orden tiene un insumo inválido")
+            acumulado[codigo] = acumulado.get(codigo, Decimal(0)) + (
+                Decimal(str(por_unidad)) * cantidad_producida
+            )
+
+        # Insumos de terceros: se asume que se consumió exactamente lo declarado en la orden.
+        for insumo in entity.insumos_terceros or []:
+            codigo = await self.inventario.resolver_codigo_articulo_tercero(insumo["tipo"])
+            acumulado[codigo] = acumulado.get(codigo, Decimal(0)) + Decimal(str(insumo["cantidad"]))
+
+        return [
+            {"codigo": codigo, "cantidad": _numero(total)} for codigo, total in acumulado.items()
+        ]
 
     def obtener(self, fabricacion_id: str) -> Fabricacion:
         return self._get(fabricacion_id)

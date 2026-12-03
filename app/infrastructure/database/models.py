@@ -1,6 +1,6 @@
 from datetime import UTC, date, datetime
 
-from sqlalchemy import JSON, Date, DateTime, Integer, String, Text
+from sqlalchemy import JSON, Boolean, Date, DateTime, Integer, String, Text, false
 from sqlalchemy import Enum as SAEnum
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -35,6 +35,12 @@ class FabricacionModel(Base):
     sync_attempts: Mapped[int] = mapped_column(Integer, default=0)
     cantidad_producida: Mapped[int | None] = mapped_column(Integer, nullable=True)
     fecha_cierre: Mapped[date | None] = mapped_column(Date, nullable=True)
+    inventario_ingreso_confirmado: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=false()
+    )
+    inventario_salida_pendiente: Mapped[list[dict[str, object]] | None] = mapped_column(
+        JSON, nullable=True
+    )
     especificaciones: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
 
 
