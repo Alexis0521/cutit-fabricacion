@@ -1,5 +1,6 @@
 from datetime import date, datetime
 from typing import Any
+from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -11,20 +12,26 @@ from app.domain.enums.estados import (
 
 
 class FabricacionCreate(BaseModel):
-    """Entrada de POST /fabricaciones (HU_CSFAB_01).
-
-    Los campos son permisivos a propósito: las reglas de negocio y sus mensajes
-    exactos (422/409) se validan en `app.domain.validators`, no en Pydantic.
-    """
+    """La validación de registro y sus mensajes pertenecen al dominio."""
 
     model_config = ConfigDict(populate_by_name=True)
 
-    tipo_producto: Any = Field(default=None, alias="tipoProducto")
-    referencia_material: Any = Field(default=None, alias="referenciaProducto")
-    cantidad: Any = None
-    especificaciones: Any = None
-    insumos_terceros: Any = Field(default=None, alias="insumosTerceros")
-    observaciones: Any = None
+    tipo_producto: Any = Field(
+        default=None, alias="tipoProducto", json_schema_extra={"examples": ["Cadena"]}
+    )
+    referencia_material: Any = Field(
+        default=None, alias="referenciaProducto", json_schema_extra={"examples": ["CAD-3/8-050"]}
+    )
+    cantidad: Any = Field(default=None, json_schema_extra={"examples": [20]})
+    especificaciones: Any = Field(
+        default=None, json_schema_extra={"examples": [{"paso": "3/8", "calibre": "0.050"}]}
+    )
+    insumos_terceros: Any = Field(
+        default=None,
+        alias="insumosTerceros",
+        json_schema_extra={"examples": [[{"tipo": "Motosierra", "cantidad": 20}]]},
+    )
+    observaciones: Any = Field(default=None, json_schema_extra={"examples": ["texto"]})
 
 
 class FabricacionRegistrada(BaseModel):
@@ -117,12 +124,10 @@ class ValidacionError(BaseModel):
     faltantes: list[Faltante] | None = None
 
 
-class NotificacionCreate(BaseModel):
-    referencia_material: str
-    tipo_producto: TipoProducto
-    cantidad: int = Field(gt=0)
-    observaciones: str | None = Field(default="Reposición por alerta de stock", max_length=250)
-    especificaciones: dict[str, Any] = Field(default_factory=dict)
+class NotificacionFabricacionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+    notificacion_id: UUID = Field(alias="notificacionId")
 
 class InsumoFormula(BaseModel):
     codigoMaterial: str

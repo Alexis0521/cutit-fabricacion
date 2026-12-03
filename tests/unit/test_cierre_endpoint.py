@@ -13,6 +13,7 @@ import httpx
 import jwt
 import pytest
 from fastapi.testclient import TestClient
+from pydantic import SecretStr
 
 from app.api.dependencies import get_fabricacion_service
 from app.application.services import fabricacion_service as service_module
@@ -49,6 +50,10 @@ class RepositorioEnMemoria:
         self.ordenes[entity.id] = copy.deepcopy(entity)
         return copy.deepcopy(entity)
 
+    def save_cierre(self, entity: Fabricacion) -> None:
+        entity.revision_cierre += 1
+        self.save(entity)
+
     def get(self, fabricacion_id: str) -> Fabricacion | None:
         orden = self.ordenes.get(fabricacion_id)
         return copy.deepcopy(orden) if orden else None
@@ -58,7 +63,7 @@ class InventarioSimulado:
     """Simula la API de Inventario (Equipo 4) con existencias que suben y bajan.
 
     Valida la API key, acepta el ingreso de producto terminado, descuenta las líneas de
-    salida (rechazando las que no tienen existencias) y busca artículos por nombre.
+    salida (rechazando las que no tienen existencias) y devuelve fichas por código.
     `fallo` permite forzar caídas: recibe la petición y devuelve una respuesta, lanza un
     error o devuelve None para atenderla normalmente.
     """
@@ -71,7 +76,6 @@ class InventarioSimulado:
             "MP-00002": 500,
             "AT-00001": 50,
         }
-        self.nombres = {"AT-00001": "Motosierra"}
         self.fallo = None
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
@@ -86,34 +90,34 @@ class InventarioSimulado:
             return self._ingreso(json.loads(request.read()))
         if request.url.path == "/inventario/salidas/fabricacion":
             return self._salida(json.loads(request.read()))
-        if request.url.path == "/inventario/existencias":
-            return self._buscar(request.url.params.get("criterio", ""))
+        if request.url.path.startswith("/inventario/articulos/"):
+            codigo = request.url.path.rsplit("/", 1)[-1]
+            if codigo not in self.existencias:
+                return httpx.Response(404)
+            tipos = {"PT": "PRODUCTO_TERMINADO", "MP": "MATERIA_PRIMA", "AT": "ARTICULO_TERCEROS"}
+            return httpx.Response(200, json={
+                "codigo": codigo, "tipo": tipos[codigo[:2]],
+                "existencias": self.existencias[codigo],
+                "unidadMedida": "kg" if codigo.startswith("MP") else None,
+            })
         return httpx.Response(404)
 
     def _ingreso(self, cuerpo: dict) -> httpx.Response:
         if cuerpo["codigo"] not in self.existencias:
             return httpx.Response(404, json={"mensaje": "No existe un artículo con ese código"})
-        self.existencias[cuerpo["codigo"]] += cuerpo["cantidad"]
+        self.existencias[cuerpo["codigo"]] += int(cuerpo["cantidad"])
         return httpx.Response(201, json={"mensaje": f"Ingreso registrado: {cuerpo['cantidad']}"})
 
     def _salida(self, cuerpo: dict) -> httpx.Response:
         rechazadas = []
-        for linea in cuerpo["lineas"]:
-            if self.existencias.get(linea["codigo"], 0) >= linea["cantidad"]:
-                self.existencias[linea["codigo"]] -= linea["cantidad"]
+        for indice, linea in enumerate(cuerpo["lineas"], start=1):
+            if self.existencias.get(linea["codigo"], 0) >= float(linea["cantidad"]):
+                self.existencias[linea["codigo"]] -= float(linea["cantidad"])
             else:
-                rechazadas.append(f"{linea['codigo']}: existencias insuficientes")
+                rechazadas.append(f"Línea {indice}: existencias insuficientes")
         if len(rechazadas) == len(cuerpo["lineas"]):
             return httpx.Response(400, json={"codigo": 400, "mensaje": "Todas rechazadas"})
         return httpx.Response(201, json={"mensaje": "Salida registrada", "lineasRechazadas": rechazadas})
-
-    def _buscar(self, criterio: str) -> httpx.Response:
-        articulos = [
-            {"codigo": codigo, "nombre": nombre}
-            for codigo, nombre in self.nombres.items()
-            if criterio.casefold() in nombre.casefold()
-        ]
-        return httpx.Response(200, json={"mensaje": "ok", "articulos": articulos, "pagina": 1})
 
     def a(self, ruta: str) -> list[httpx.Request]:
         return [peticion for peticion in self.peticiones if peticion.url.path == ruta]
@@ -146,8 +150,9 @@ def entorno(monkeypatch):
     monkeypatch.setattr(service_module, "FabricacionRepository", lambda _: repo)
     monkeypatch.setattr(service_module, "_hoy", lambda: HOY)
     monkeypatch.setattr(settings, "external_mode", "http")
-    monkeypatch.setattr(settings, "inventario_api_key", "clave-de-prueba")
-    monkeypatch.setattr(settings, "inventario_api_key_header", "X-API-Key")
+    monkeypatch.setattr(settings, "inventario_api_key", SecretStr("clave-de-prueba"))
+    monkeypatch.setattr(settings, "inventario_producto_por_referencia", {})
+    monkeypatch.setattr(settings, "inventario_tercero_por_tipo", {"Motosierra": "AT-00001"})
 
     cliente_real = httpx.AsyncClient
     transporte = httpx.MockTransport(inventario)
@@ -236,7 +241,7 @@ def test_cierre_exitoso_registra_el_producto_terminado_y_descuenta_los_materiale
     assert inventario.a(INGRESO)[0].method == "POST"
     assert inventario.cuerpo(INGRESO) == {
         "codigo": "PT-00001",
-        "cantidad": 20,
+        "cantidad": "20",
         "fecha": "20/10/2026",
         "referenciaFabricacion": ID_ORDEN,
     }
@@ -246,8 +251,8 @@ def test_cierre_exitoso_registra_el_producto_terminado_y_descuenta_los_materiale
         "referenciaFabricacion": ID_ORDEN,
         "fecha": "20/10/2026",
         "lineas": [
-            {"codigo": "MP-00001", "cantidad": 50},
-            {"codigo": "MP-00002", "cantidad": 20},
+            {"codigo": "MP-00001", "cantidad": "50"},
+            {"codigo": "MP-00002", "cantidad": "20"},
         ],
     }
     # Efecto en el inventario: el producto terminado sube y los materiales bajan.
@@ -273,7 +278,7 @@ def test_cierre_con_insumos_de_terceros_los_descuenta_tal_como_se_declararon(ent
 
     assert response.status_code == 200
     assert response.json()["sincronizacion"] == "Sincronizado"
-    assert {"codigo": "AT-00001", "cantidad": 4} in inventario.cuerpo(SALIDA)["lineas"]
+    assert {"codigo": "AT-00001", "cantidad": "4"} in inventario.cuerpo(SALIDA)["lineas"]
     assert inventario.existencias["AT-00001"] == 46
 
 
@@ -285,7 +290,7 @@ def test_cierre_con_insumo_de_terceros_desconocido_queda_pendiente_de_sincroniza
 
     assert response.status_code == 200
     assert response.json()["mensaje"] == MSG_PENDIENTE
-    assert inventario.existencias["PT-00001"] == 20  # el ingreso sí quedó registrado
+    assert inventario.existencias["PT-00001"] == 0
     assert inventario.a(SALIDA) == []
 
 
@@ -341,7 +346,7 @@ def test_cierre_con_inventario_sin_confirmar_queda_cerrada_y_no_sincronizada(ent
 def test_cierre_con_api_key_invalida_deja_la_orden_pendiente(entorno, monkeypatch):
     cliente, repo, inventario = entorno
     sembrar(repo)
-    monkeypatch.setattr(settings, "inventario_api_key", "otra-clave")
+    monkeypatch.setattr(settings, "inventario_api_key", SecretStr("otra-clave"))
 
     response = cerrar(cliente)
 
@@ -354,7 +359,7 @@ def test_si_cae_el_descuento_el_ingreso_queda_registrado_y_el_reintento_no_lo_du
     cliente, repo, inventario = entorno
     sembrar(repo)
     inventario.fallo = lambda request: (
-        httpx.Response(503) if request.url.path == SALIDA else None
+        httpx.Response(400) if request.url.path == SALIDA else None
     )
 
     cierre = cerrar(cliente)
@@ -387,18 +392,45 @@ def test_con_un_descuento_rechazado_el_reintento_solo_reenvia_esa_linea(entorno)
     assert inventario.existencias["MP-00001"] == 950  # la línea aceptada ya se descontó
     assert inventario.existencias["MP-00002"] == 5
     assert repo.ordenes[ID_ORDEN].inventario_salida_pendiente == [
-        {"codigo": "MP-00002", "cantidad": 20}
+        {"codigo": "MP-00002", "cantidad": "20"}
     ]
 
     inventario.existencias["MP-00002"] = 100  # llega mercancía
     reintento = sincronizar(cliente)
 
     assert reintento.status_code == 200
-    assert inventario.cuerpo(SALIDA, 1)["lineas"] == [{"codigo": "MP-00002", "cantidad": 20}]
+    assert inventario.cuerpo(SALIDA, 1)["lineas"] == [{"codigo": "MP-00002", "cantidad": "20"}]
     assert inventario.existencias["MP-00001"] == 950  # no se descontó dos veces
     assert inventario.existencias["MP-00002"] == 80
     assert inventario.existencias["PT-00001"] == 20
     assert repo.ordenes[ID_ORDEN].sincronizacion == EstadoSincronizacion.SINCRONIZADO
+
+
+def test_cierre_divide_lotes_y_no_repite_el_lote_confirmado(entorno):
+    cliente, repo, inventario = entorno
+    orden = sembrar(repo)
+    componentes = []
+    for numero in range(1, 52):
+        codigo = f"MP-{numero:05}"
+        inventario.existencias[codigo] = 100
+        componentes.append({"codigo": codigo, "descripcion": codigo, "cantidad": 1, "unidad": "kg"})
+    orden.formula_snapshot = {"items": componentes}
+    repo.save(orden)
+
+    def rechazar_segundo_lote(request):
+        if request.url.path == SALIDA and len(inventario.a(SALIDA)) == 2:
+            return httpx.Response(400)
+        return None
+
+    inventario.fallo = rechazar_segundo_lote
+    assert cerrar(cliente).json()["sincronizacion"] == "No Sincronizado"
+    assert [len(inventario.cuerpo(SALIDA, i)["lineas"]) for i in range(2)] == [50, 1]
+    inventario.recuperarse()
+
+    assert sincronizar(cliente).status_code == 200
+    assert inventario.cuerpo(SALIDA, 2)["lineas"] == [{"codigo": "MP-00051", "cantidad": "20"}]
+    assert len(inventario.a(INGRESO)) == 1
+    assert inventario.existencias["MP-00001"] == inventario.existencias["MP-00051"] == 80
 
 
 def test_el_cierre_es_irreversible(entorno):
@@ -558,7 +590,7 @@ def test_cierre_con_error_inesperado_devuelve_500_sin_perder_el_cierre(entorno):
     assert response.json() == {"detail": MSG_500}
     guardada = repo.ordenes[ID_ORDEN]
     assert guardada.estado == EstadoFabricacion.CERRADA
-    assert guardada.sincronizacion == EstadoSincronizacion.PENDIENTE
+    assert guardada.sincronizacion == EstadoSincronizacion.NO_SINCRONIZADO
     assert guardada.cantidad_producida == 20
 
 
@@ -589,7 +621,7 @@ def test_sincronizacion_exitosa_devuelve_200_para_cada_rol_autorizado(entorno, r
         "sincronizacion": "Sincronizado",
     }
     # El reintento reenvía exactamente el cierre guardado.
-    assert inventario.cuerpo(INGRESO)["cantidad"] == 20
+    assert inventario.cuerpo(INGRESO)["cantidad"] == "20"
     assert inventario.cuerpo(INGRESO)["fecha"] == "20/10/2026"
     assert inventario.existencias["PT-00001"] == 20
     assert inventario.existencias["MP-00001"] == 950

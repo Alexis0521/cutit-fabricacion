@@ -139,9 +139,8 @@ def test_registrar_assigns_order_to_authenticated_manufacturer(api_client):
     assert service.registrar.await_args.kwargs["fabricante_id"] == "fab-1"
 
 
-def test_gerente_cannot_assign_unverified_manufacturer_when_registering(api_client):
+def test_gerente_no_puede_registrar_orden(api_client):
     client, service = api_client
-    service.registrar.return_value = make_fabricacion()
 
     response = client.post(
         "/fabricaciones",
@@ -153,11 +152,9 @@ def test_gerente_cannot_assign_unverified_manufacturer_when_registering(api_clie
         },
     )
 
-    assert response.status_code == 201
-    assert service.registrar.await_args.args[0].model_dump().get(
-        "fabricante_id"
-    ) is None
-    assert service.registrar.await_args.kwargs["fabricante_id"] is None
+    assert response.status_code == 403
+    assert response.json() == {"detail": "No tiene autorización para realizar esta operación"}
+    service.registrar.assert_not_awaited()
 
 
 def test_manufacturer_without_subject_cannot_register_order(api_client):

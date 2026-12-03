@@ -55,27 +55,22 @@ MSG_SINCRONIZADA = "Orden sincronizada con Inventario"
 
 @router.post("", response_model=FabricacionRegistrada, status_code=201)
 async def registrar(
-    data: FabricacionCreate,
+    data: FabricacionCreate | None = None,
     service: FabricacionService = Depends(get_fabricacion_service),
-    usuario: dict = Depends(
-        require_roles("FABRICANTE", "GERENTE_FABRICACION")
-    ),
+    usuario: dict = Depends(require_roles("FABRICANTE")),
 ) -> FabricacionRegistrada:
-    fabricante_id = None
-    if usuario.get("role") == "FABRICANTE":
-        identidad_fabricante = usuario.get("sub")
-        if (
-            not isinstance(identidad_fabricante, str)
-            or not identidad_fabricante.strip()
-        ):
-            raise HTTPException(
-                status_code=403,
-                detail="El token no identifica al fabricante",
-            )
-        fabricante_id = identidad_fabricante
+    fabricante_id = usuario.get("sub")
+    if not isinstance(fabricante_id, str) or not fabricante_id.strip():
+        raise HTTPException(
+            status_code=403,
+            detail="El token no identifica al fabricante",
+        )
 
     try:
-        entity = await service.registrar(data, fabricante_id=fabricante_id)
+        entity = await service.registrar(
+            data if data is not None else FabricacionCreate(),
+            fabricante_id=fabricante_id,
+        )
     except DomainError:
         raise
     except Exception as exc:

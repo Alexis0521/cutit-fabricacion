@@ -44,6 +44,11 @@ class Fabricacion:
     inventario_ingreso_confirmado: bool = False
     inventario_salida_pendiente: list[dict[str, Any]] | None = None
 
+    referencia_fabricacion: str | None = None
+    ingreso_inventario: dict | None = None
+    salida_inventario: dict | None = None
+    revision_cierre: int = 0
+
     def __post_init__(self) -> None:
         if self.cantidad <= 0:
             raise DomainError("La cantidad debe ser mayor que cero", 422)

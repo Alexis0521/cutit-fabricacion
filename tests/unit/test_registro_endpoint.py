@@ -3,14 +3,17 @@
 import httpx
 import pytest
 from fastapi.testclient import TestClient
+from pydantic import SecretStr
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
 from app.application.services import fabricacion_service as service_module
+from app.core.config import settings
 from app.core.security import current_user
 from app.infrastructure.database.connection import Base, get_db
 from app.infrastructure.database.models import FabricacionModel
+from app.infrastructure.external.materiales_client import MaterialesClient
 from app.main import app
 
 PAYLOAD = {
@@ -24,12 +27,22 @@ PAYLOAD = {
 
 
 class MaterialesSimulado:
-    resultado: object = {"id": "CAD-3/8-050", "formula": {"estado": "APROBADA", "version": "1"}}
+    resultado: object = {"id": "CAD-3/8-050"}
+    estado_formula = "APROBADA"
 
     async def obtener_material(self, referencia: str):
         if isinstance(self.resultado, Exception):
             raise self.resultado
         return self.resultado
+
+    async def obtener_formula(self, formula_id: str):
+        return {
+            "formulaId": formula_id,
+            "nombre": "CAD-3/8-050",
+            "estado": self.estado_formula,
+            "version": 1,
+            "componentes": [],
+        }
 
 
 def http_error(status: int) -> httpx.HTTPStatusError:
@@ -47,7 +60,7 @@ def entorno(monkeypatch: pytest.MonkeyPatch):
     Base.metadata.create_all(engine)
     session_factory = sessionmaker(bind=engine)
     materiales = MaterialesSimulado()
-    materiales.resultado = {"id": "CAD-3/8-050", "formula": {"estado": "APROBADA", "version": "1"}}
+    monkeypatch.setattr(settings, "external_mode", "mock")
 
     def get_db_test():
         with session_factory() as db:
@@ -143,12 +156,14 @@ def test_datos_faltantes_indican_cual_falta(entorno):
     ]
 
 
-def test_cuerpo_vacio_devuelve_422_con_todos_los_faltantes(entorno):
+@pytest.mark.parametrize("cuerpo", [None, {}])
+def test_cuerpo_vacio_devuelve_422_con_todos_los_faltantes(entorno, cuerpo):
     client, _, _ = entorno
 
-    response = client.post("/fabricaciones", json={})
+    response = client.post("/fabricaciones", json=cuerpo)
 
     assert response.status_code == 422
+    assert response.json()["detail"] == "Faltan datos obligatorios"
     assert len(response.json()["faltantes"]) == 4
 
 
@@ -162,23 +177,71 @@ def test_referencia_inexistente_devuelve_422(entorno):
     assert response.json() == {"detail": "La referencia de producto no es válida"}
 
 
+@pytest.mark.parametrize("modo", ["mock", "http"])
 @pytest.mark.parametrize(
-    "estado",
+    ("estado", "mensaje"),
     [
-        "BORRADOR",
-        "EVALUANDO_PATENTE",
-        "RECHAZADA_POR_INFRACCION",
+        ("BORRADOR", "La fórmula de la referencia aún no está aprobada"),
+        ("EVALUANDO_PATENTE", "La fórmula de la referencia aún no está aprobada"),
+        (
+            "RECHAZADA_POR_INFRACCION",
+            "La fórmula de la referencia fue rechazada por infracción de patente y no puede fabricarse",
+        ),
+        ("DESCONTINUADA", "La fórmula de la referencia aún no está aprobada"),
     ],
 )
-def test_registro_no_infiere_formula_desde_respuesta_de_material(entorno, estado):
+def test_registro_exige_formula_aprobada_antes_de_persistir(
+    entorno, monkeypatch, modo, estado, mensaje
+):
     client, materiales, session_factory = entorno
-    materiales.resultado = {"id": "CAD-3/8-050", "formula": {"estado": estado}}
+    monkeypatch.setattr(settings, "external_mode", modo)
+    monkeypatch.setattr(settings, "materiales_nombre_formula_es_referencia", True)
+    monkeypatch.setattr(settings, "materiales_formula_por_referencia", {})
+    if modo == "http":
+        monkeypatch.setattr(settings, "materiales_api_key", SecretStr("materiales-pruebas"))
+        monkeypatch.setattr(service_module, "MaterialesClient", MaterialesClient)
+
+        def responder(request):
+            assert request.headers["X-API-Key"] == "materiales-pruebas"
+            if request.url.path == "/formulas":
+                assert request.url.params["buscar"] == PAYLOAD["referenciaProducto"]
+                return httpx.Response(200, json={
+                    "pagina": 1,
+                    "totalPaginas": 1,
+                    "formulas": [{
+                        "formulaId": "form-001",
+                        "nombre": PAYLOAD["referenciaProducto"],
+                        "estado": "APROBADA",
+                    }],
+                })
+            assert request.url.path == "/formulas/form-001"
+            return httpx.Response(200, json={
+                "formulaId": "form-001",
+                "nombre": PAYLOAD["referenciaProducto"],
+                "estado": materiales.estado_formula,
+                "version": 1,
+                "componentes": [],
+            })
+
+        async_client = httpx.AsyncClient
+        transport = httpx.MockTransport(responder)
+        monkeypatch.setattr(
+            httpx, "AsyncClient", lambda **kwargs: async_client(transport=transport, **kwargs)
+        )
+
+    materiales.estado_formula = estado
 
     response = client.post("/fabricaciones", json=PAYLOAD)
 
-    assert response.status_code == 201
+    assert response.status_code == 409
+    assert response.json() == {"detail": mensaje}
     with session_factory() as db:
-        assert db.query(FabricacionModel).count() == 1
+        assert db.query(FabricacionModel).count() == 0
+
+    materiales.estado_formula = "APROBADA"
+    aprobada = client.post("/fabricaciones", json=PAYLOAD)
+    assert aprobada.status_code == 201
+    assert aprobada.json()["id"] == "ORD-000001"
 
 
 @pytest.mark.parametrize(
@@ -209,7 +272,7 @@ def test_error_inesperado_devuelve_500(entorno):
 def test_rol_sin_permiso_devuelve_403(entorno):
     client, _, _ = entorno
     app.dependency_overrides[current_user] = lambda: {
-        "role": "ENCARGADO_ENSAMBLE"
+        "role": "ENCARGADO_ENSAMBLAJE"
     }
 
     response = client.post("/fabricaciones", json=PAYLOAD)
