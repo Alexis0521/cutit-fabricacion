@@ -56,9 +56,9 @@ class FabricacionService:
         self.inventario = InventarioClient()
         self.notificaciones = NotificacionesClient()
 
-    async def registrar_desde_notificacion(
+    async def _obtener_datos_desde_notificacion(
         self, notificacion_id: UUID
-    ) -> Fabricacion:
+    ) -> dict:
         try:
             notificacion = await self.notificaciones.obtener_estado(
                 str(notificacion_id)
@@ -124,15 +124,31 @@ class FabricacionService:
                 },
             ) from exc
 
-        referencia = datos_orden.referencia_material
+        return {
+            "referencia": datos_orden.referencia_material,
+            "tipo_producto": datos_orden.tipo_producto,
+            "cantidad": datos_orden.cantidad,
+            "especificaciones": datos_orden.especificaciones,
+            "insumos_terceros": datos_orden.insumos_terceros,
+            "observaciones": datos_orden.observaciones,
+        }
+
+    async def registrar_desde_notificacion(
+        self, notificacion_id: UUID
+    ) -> Fabricacion:
+        datos_orden = await self._obtener_datos_desde_notificacion(
+            notificacion_id
+        )
+
+        referencia = datos_orden["referencia"]
 
         await self._validar_material_y_formula_notificacion(
             referencia
         )
 
         orden_existente = self.repo.buscar_orden_que_cubre_demanda(
-            referencia,
-            datos_orden.cantidad,
+        referencia,
+        datos_orden["cantidad"],
         )
 
         if orden_existente is not None:
@@ -147,12 +163,12 @@ class FabricacionService:
             )
 
         entity = Fabricacion(
-            referencia_material=referencia,
-            tipo_producto=datos_orden.tipo_producto,
-            cantidad=datos_orden.cantidad,
-            especificaciones=datos_orden.especificaciones,
-            insumos_terceros=datos_orden.insumos_terceros,
-            observaciones=datos_orden.observaciones,
+        referencia_material=referencia,
+        tipo_producto=datos_orden["tipo_producto"],
+        cantidad=datos_orden["cantidad"],
+        especificaciones=datos_orden["especificaciones"],
+        insumos_terceros=datos_orden["insumos_terceros"],
+        observaciones=datos_orden["observaciones"],
         )
 
         registrada = self.repo.save(entity)
@@ -174,6 +190,42 @@ class FabricacionService:
 
         return registrada
 
+
+    async def marcar_notificacion_atendida(
+        self, notificacion_id: UUID
+    ) -> dict:
+        datos_orden = await self._obtener_datos_desde_notificacion(
+            notificacion_id
+        )
+
+        orden_existente = self.repo.buscar_orden_que_cubre_demanda(
+            datos_orden["referencia"],
+            datos_orden["cantidad"],
+        )
+
+        if orden_existente is None:
+            raise DomainError(
+                "No existe una orden en curso que cubra la demanda de este producto",
+                409,
+            )
+
+        try:
+            await self.notificaciones.marcar_como_leida(
+                str(notificacion_id)
+            )
+
+        except (httpx.HTTPError, TypeError, ValueError, RuntimeError) as exc:
+            raise DomainError(
+                MSG_NOTIFICACIONES_NO_DISPONIBLE,
+                503,
+            ) from exc
+
+        return {
+            "mensaje": "Notificación marcada como atendida correctamente",
+            "notificacionId": str(notificacion_id),
+            "ordenId": orden_existente.id,
+            "notificacionAtendida": True,
+        }
 
     async def _validar_material_y_formula_notificacion(
         self, referencia: str

@@ -400,3 +400,73 @@ async def test_hu09_rechaza_datos_invalidos(
 
     service.repo.save.assert_not_called()
     service.notificaciones.marcar_como_leida.assert_not_awaited()
+
+
+@pytest.mark.anyio
+async def test_hu09_marcar_notificacion_atendida(
+    service,
+    notificacion_completa,
+):
+    orden = Mock()
+    orden.id = "ORD-000099"
+
+    service.repo.buscar_orden_que_cubre_demanda.return_value = orden
+
+    resultado = await service.marcar_notificacion_atendida(
+        notificacion_completa
+    )
+
+    assert resultado["ordenId"] == "ORD-000099"
+    assert resultado["notificacionAtendida"] is True
+    assert resultado["notificacionId"] == str(notificacion_completa)
+
+    service.repo.buscar_orden_que_cubre_demanda.assert_called_once_with(
+        "CAD-1", 8
+    )
+
+    service.notificaciones.marcar_como_leida.assert_awaited_once_with(
+        str(notificacion_completa)
+    )
+
+    service.repo.save.assert_not_called()
+
+
+@pytest.mark.anyio
+async def test_hu09_no_atender_sin_orden_que_cubra_demanda(
+    service,
+    notificacion_completa,
+):
+    service.repo.buscar_orden_que_cubre_demanda.return_value = None
+
+    with pytest.raises(DomainError) as error:
+        await service.marcar_notificacion_atendida(
+            notificacion_completa
+        )
+
+    assert error.value.status_code == 409
+
+    service.notificaciones.marcar_como_leida.assert_not_awaited()
+    service.repo.save.assert_not_called()
+
+
+@pytest.mark.anyio
+async def test_hu09_error_al_atender_manualmente(
+    service,
+    notificacion_completa,
+):
+    service.repo.buscar_orden_que_cubre_demanda.return_value = Mock(
+        id="ORD-000099"
+    )
+
+    service.notificaciones.marcar_como_leida.side_effect = (
+        httpx.ConnectError("Servicio no disponible")
+    )
+
+    with pytest.raises(DomainError) as error:
+        await service.marcar_notificacion_atendida(
+            notificacion_completa
+        )
+
+    assert error.value.status_code == 503
+
+    service.repo.save.assert_not_called()
