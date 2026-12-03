@@ -110,3 +110,125 @@ def test_cierre_y_movimientos_persisten_y_una_revision_obsoleta_no_puede_reenvia
             assert cargada.salida_inventario == entity.salida_inventario
     finally:
         engine.dispose()
+
+
+@pytest.fixture
+def repository():
+    engine = create_engine("sqlite:///:memory:")
+    Base.metadata.create_all(bind=engine)
+
+    try:
+        with Session(engine) as session:
+            yield FabricacionRepository(session)
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize(
+    "estado",
+    [
+        EstadoFabricacion.REGISTRADA,
+        EstadoFabricacion.VALIDADA,
+        EstadoFabricacion.EN_PROCESO,
+    ],
+)
+def test_buscar_orden_que_cubre_demanda(repository, estado):
+    entity = Fabricacion(
+        referencia_material="CAD-1",
+        tipo_producto=TipoProducto.CADENA,
+        cantidad=50,
+        estado=estado,
+    )
+
+    guardada = repository.save(entity)
+
+    resultado = repository.buscar_orden_que_cubre_demanda(
+        "CAD-1", 30
+    )
+
+    assert resultado is not None
+    assert resultado.id == guardada.id
+    assert resultado.cantidad == 50
+
+
+def test_buscar_orden_cubre_demanda_exacta(repository):
+    entity = Fabricacion(
+        referencia_material="CAD-1",
+        tipo_producto=TipoProducto.CADENA,
+        cantidad=30,
+        estado=EstadoFabricacion.REGISTRADA,
+    )
+
+    guardada = repository.save(entity)
+
+    resultado = repository.buscar_orden_que_cubre_demanda(
+        "CAD-1", 30
+    )
+
+    assert resultado is not None
+    assert resultado.id == guardada.id
+
+
+@pytest.mark.parametrize(
+    ("referencia", "cantidad", "estado"),
+    [
+        ("CAD-1", 20, EstadoFabricacion.REGISTRADA),
+        ("CAD-1", 100, EstadoFabricacion.CERRADA),
+        ("CAD-2", 100, EstadoFabricacion.EN_PROCESO),
+    ],
+)
+def test_buscar_orden_ignora_ordenes_no_validas(
+    repository,
+    referencia,
+    cantidad,
+    estado,
+):
+    entity = Fabricacion(
+        referencia_material=referencia,
+        tipo_producto=TipoProducto.CADENA,
+        cantidad=cantidad,
+        estado=estado,
+    )
+
+    repository.save(entity)
+
+    resultado = repository.buscar_orden_que_cubre_demanda(
+        "CAD-1", 30
+    )
+
+    assert resultado is None
+
+
+def test_buscar_orden_sin_registros(repository):
+    resultado = repository.buscar_orden_que_cubre_demanda(
+        "CAD-1", 30
+    )
+
+    assert resultado is None
+
+
+def test_buscar_orden_prioriza_la_mas_antigua(repository):
+    primera = repository.save(
+        Fabricacion(
+            referencia_material="CAD-1",
+            tipo_producto=TipoProducto.CADENA,
+            cantidad=50,
+            estado=EstadoFabricacion.REGISTRADA,
+        )
+    )
+
+    repository.save(
+        Fabricacion(
+            referencia_material="CAD-1",
+            tipo_producto=TipoProducto.CADENA,
+            cantidad=80,
+            estado=EstadoFabricacion.VALIDADA,
+        )
+    )
+
+    resultado = repository.buscar_orden_que_cubre_demanda(
+        "CAD-1", 30
+    )
+
+    assert resultado is not None
+    assert resultado.id == primera.id

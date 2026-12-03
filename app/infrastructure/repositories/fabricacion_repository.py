@@ -3,6 +3,7 @@ from sqlalchemy.orm import Session
 
 from app.core.exceptions import DomainError
 from app.domain.entities.fabricacion import Fabricacion
+from app.domain.enums.estados import EstadoFabricacion
 from app.infrastructure.database.models import FabricacionModel, SecuenciaOrdenModel
 
 
@@ -85,6 +86,29 @@ class FabricacionRepository:
 
     def get(self, fabricacion_id: str) -> Fabricacion | None:
         model = self.db.get(FabricacionModel, fabricacion_id)
+        return self.to_entity(model) if model else None
+
+    def buscar_orden_que_cubre_demanda(
+        self,
+        referencia_material: str,
+        cantidad: int,
+    ) -> Fabricacion | None:
+        stmt = (
+            select(FabricacionModel)
+            .where(
+                FabricacionModel.referencia_material == referencia_material,
+                FabricacionModel.estado != EstadoFabricacion.CERRADA,
+                FabricacionModel.cantidad >= cantidad,
+            )
+            .order_by(
+                FabricacionModel.created_at.asc(),
+                FabricacionModel.id.asc(),
+            )
+            .limit(1)
+        )
+
+        model = self.db.scalars(stmt).first()
+
         return self.to_entity(model) if model else None
 
     def list(self, offset: int, limit: int, estado: str | None = None) -> list[Fabricacion]:

@@ -30,6 +30,14 @@ Los puertos y credenciales se configuran mediante variables de entorno; no se de
 4. Verifica los tipos con Mypy: `py -m mypy --disallow-untyped-defs app`.
 5. Ejecutar todas las comprobaciones de cobertura, incluyendo el mínimo del 80 %: `py -m pytest --cov=app --cov-report=term-missing --cov-fail-under=80`
 
+## Despliegue en AWS
+
+El pipeline publica las imágenes tras las pruebas, la cobertura y el análisis de SonarCloud. Los pushes a `main` también deben aprobar el Quality Gate antes de publicar y desplegar en EC2. En `develop` y en los pull requests admitidos, SonarCloud analiza el código sin que el workflow espere el resultado del Quality Gate. El servidor usa el SHA para descargar la imagen, ejecutar `alembic upgrade head` y esperar a que la API responda en `/health`. Tras esa comprobación, el script persiste un solo `IMAGE_TAG` en el `.env` del servidor. Una recreación manual desde el directorio de despliegue usa ese SHA. Para desarrollo local, configura `IMAGE_TAG=latest` y `DEPLOYMENT_READY=1` como indica `.env.example`.
+
+Antes de migrar, el script instala la configuración de Compose y deja `DEPLOYMENT_READY` vacía en el `.env`. Esto impide que Compose recree la API manualmente. El primer despliegue puede empezar con un `.env` sin `IMAGE_TAG` ni `DEPLOYMENT_READY`, porque el pipeline suministra ambos a sus propios comandos. Cuando `/health` confirma que PostgreSQL responde, el script guarda el SHA y levanta el bloqueo en la misma escritura atómica.
+
+Alembic se ejecuta con la imagen candidata mientras la API anterior sigue activa. Las migraciones deben ser compatibles con ambas versiones durante esa transición. Si falla la migración, la API no se recrea. Si falla el arranque, la salud o la escritura final, se mantiene el bloqueo y el último SHA confirmado. Usa `docker ps` y `docker logs` para diagnosticar el contenedor y vuelve a ejecutar el despliegue tras corregir el fallo. El pipeline no ejecuta downgrades ni arranca automáticamente una imagen anterior.
+
 ## Modo mock
 
 `EXTERNAL_MODE=mock` habilita respuestas locales simplificadas para probar el flujo sin disponer de los servicios externos. El mock no representa los contratos reales ni simula faltantes de inventario.
