@@ -1,4 +1,6 @@
+import re
 from dataclasses import dataclass, field
+from datetime import date
 from typing import Any
 
 from app.core.exceptions import DomainError
@@ -18,6 +20,18 @@ MSG_FORMULA_NO_APROBADA = "La fórmula de la referencia aún no está aprobada"
 MSG_FORMULA_RECHAZADA = (
     "La fórmula de la referencia fue rechazada por infracción de patente y no puede fabricarse"
 )
+MSG_ORDEN_NO_ENCONTRADA = "No se encontró la orden"
+MSG_ESTADO_CIERRE = "No es posible cerrar la orden en su estado actual"
+MSG_CANTIDAD_PRODUCIDA_INVALIDA = (
+    "La cantidad producida debe ser un número entero mayor que cero"
+)
+MSG_CANTIDAD_PRODUCIDA_DIFERENTE = (
+    "La cantidad producida debe ser igual a la cantidad de la orden"
+)
+MSG_FECHA_CIERRE_INVALIDA = "La fecha de cierre no es válida (use el formato AAAA-MM-DD)"
+MSG_FECHA_CIERRE_FUTURA = "La fecha de cierre no puede ser una fecha futura"
+
+_FORMATO_FECHA = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 
 
 @dataclass
@@ -134,3 +148,47 @@ def validar_formula_aprobada(estado: Any) -> None:
     if estado == EstadoFormula.RECHAZADA_POR_INFRACCION.value:
         raise DomainError(MSG_FORMULA_RECHAZADA, 409)
     raise DomainError(MSG_FORMULA_NO_APROBADA, 409)
+
+
+@dataclass
+class DatosCierre:
+    cantidad_producida: int
+    fecha_cierre: date
+
+
+def _parsear_fecha(valor: Any) -> date:
+    if not isinstance(valor, str) or not _FORMATO_FECHA.fullmatch(valor.strip()):
+        raise DomainError(MSG_FECHA_CIERRE_INVALIDA, 422)
+    try:
+        return date.fromisoformat(valor.strip())
+    except ValueError as exc:
+        raise DomainError(MSG_FECHA_CIERRE_INVALIDA, 422) from exc
+
+
+def validar_datos_cierre(
+    cantidad_producida: Any,
+    fecha_cierre: Any,
+    cantidad_orden: int,
+    hoy: date,
+) -> DatosCierre:
+    """Valida el body de HU_CSFAB_02 (todo 422). `hoy` es la fecha actual de negocio."""
+    faltantes = [
+        {"campo": nombre, "mensaje": f"El campo {nombre} es obligatorio"}
+        for nombre, valor in (
+            ("cantidadProducida", cantidad_producida),
+            ("fechaCierre", fecha_cierre),
+        )
+        if _vacio(valor)
+    ]
+    if faltantes:
+        raise DomainError(MSG_DATOS_OBLIGATORIOS, 422, {"faltantes": faltantes})
+
+    if not _es_entero_positivo(cantidad_producida):
+        raise DomainError(MSG_CANTIDAD_PRODUCIDA_INVALIDA, 422)
+    if cantidad_producida != cantidad_orden:
+        raise DomainError(MSG_CANTIDAD_PRODUCIDA_DIFERENTE, 422)
+
+    fecha = _parsear_fecha(fecha_cierre)
+    if fecha > hoy:
+        raise DomainError(MSG_FECHA_CIERRE_FUTURA, 422)
+    return DatosCierre(cantidad_producida=cantidad_producida, fecha_cierre=fecha)

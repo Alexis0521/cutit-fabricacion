@@ -36,6 +36,21 @@ OrdenId = Annotated[
     ),
 ]
 
+# Para cierre/sincronización un id que no existe (aunque no tenga el formato ORD-nnnnnn)
+# debe responder 404 "No se encontró la orden", no un 422 de formato.
+OrdenIdExistente = Annotated[
+    str,
+    Path(min_length=1, max_length=100, description="Ej.: ORD-000123"),
+]
+
+MSG_ERROR_INESPERADO = "La operación no pudo completarse, intente nuevamente más tarde"
+MSG_CIERRE_SINCRONIZADO = (
+    "Orden cerrada correctamente: inventario de producto terminado actualizado "
+    "y materiales descontados"
+)
+MSG_CIERRE_PENDIENTE = "Orden cerrada; pendiente de sincronización con Inventario"
+MSG_SINCRONIZADA = "Orden sincronizada con Inventario"
+
 
 @router.post("", response_model=FabricacionRegistrada, status_code=201)
 async def registrar(
@@ -174,46 +189,59 @@ async def formula(
     return await service.formula(fabricacion_id)
 
 
-@router.post("/{fabricacion_id}/cierre", response_model=CierreResult)
+@router.post(
+    "/{fabricacion_id}/cierre",
+    response_model=CierreResult,
+    summary="Cerrar una orden de fabricación (HU_CSFAB_02)",
+)
 async def cerrar(
-    fabricacion_id: OrdenId,
-    datos: FabricacionCierre | None = None,
+    fabricacion_id: OrdenIdExistente,
+    data: FabricacionCierre | None = None,
     service: FabricacionService = Depends(get_fabricacion_service),
     _: dict = Depends(require_roles("FABRICANTE")),
 ) -> CierreResult:
     try:
-        entity = await service.cerrar(fabricacion_id, datos or FabricacionCierre())
+        fabricacion = await service.cerrar(fabricacion_id, data)
     except DomainError:
         raise
     except Exception as exc:
-        raise DomainError(
-            "La operación no pudo completarse, intente nuevamente más tarde", 500
-        ) from exc
-    mensaje = (
-        "Orden cerrada correctamente: inventario de producto terminado actualizado y materiales descontados"
-        if entity.sincronizacion == EstadoSincronizacion.SINCRONIZADO
-        else "Orden cerrada; pendiente de sincronización con Inventario"
+        raise DomainError(MSG_ERROR_INESPERADO, 500) from exc
+
+    sincronizada = fabricacion.sincronizacion == EstadoSincronizacion.SINCRONIZADO
+    return CierreResult(
+        mensaje=MSG_CIERRE_SINCRONIZADO if sincronizada else MSG_CIERRE_PENDIENTE,
+        **FabricacionRead.model_validate(fabricacion).model_dump(),
+        cantidadProducida=fabricacion.cantidad_producida,
+        fechaCierre=fabricacion.fecha_cierre,
+        fechaRegistro=fabricacion.closed_at,
     )
-    return CierreResult(**FabricacionRead.model_validate(entity).model_dump(), mensaje=mensaje)
 
 
-@router.post("/{fabricacion_id}/sincronizacion", response_model=CierreResult)
+@router.post(
+    "/{fabricacion_id}/sincronizacion",
+    response_model=CierreResult,
+    summary="Reintentar la sincronización de una orden cerrada con Inventario",
+)
 async def sincronizar(
-    fabricacion_id: OrdenId,
+    fabricacion_id: OrdenIdExistente,
     service: FabricacionService = Depends(get_fabricacion_service),
-    _: dict = Depends(require_roles("FABRICANTE", "GERENTE_FABRICACION", "ENCARGADO_ENSAMBLAJE")),
+    _: dict = Depends(
+        require_roles("ENCARGADO_ENSAMBLAJE", "GERENTE_FABRICACION", "FABRICANTE")
+    ),
 ) -> CierreResult:
     try:
-        entity = await service.sincronizar(fabricacion_id)
+        fabricacion = await service.sincronizar(fabricacion_id)
     except DomainError:
         raise
     except Exception as exc:
-        raise DomainError(
-            "La operación no pudo completarse, intente nuevamente más tarde", 500
-        ) from exc
+        raise DomainError(MSG_ERROR_INESPERADO, 500) from exc
+
     return CierreResult(
-        **FabricacionRead.model_validate(entity).model_dump(),
-        mensaje="Orden sincronizada con Inventario",
+        **FabricacionRead.model_validate(fabricacion).model_dump(),
+        mensaje=MSG_SINCRONIZADA,
+        cantidadProducida=fabricacion.cantidad_producida,
+        fechaCierre=fabricacion.fecha_cierre,
+        fechaRegistro=fabricacion.closed_at,
     )
 
 

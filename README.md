@@ -98,6 +98,13 @@ La modificación de órdenes acepta cantidad, especificaciones técnicas, insumo
 
 ## Decisiones y limitaciones conocidas
 
+- El cierre devuelve cantidad producida, fecha declarada y fecha de registro del servidor. Cierre y resincronización responden 404 para una orden inexistente, incluso si el identificador carece del formato habitual.
+- La migración `20261204_merge_cierre` une el historial publicado de `develop` con el de Inventario. Conserva las cantidades ya registradas y recupera la cantidad producida de cierres de `develop` cuya referencia y fecha ya estaban guardadas.
+- La fecha de negocio usa `UTC_OFFSET_HOURS` (por defecto `-5`).
+- Las salidas con más de 50 líneas se dividen en lotes. Se registra cada lote antes de enviar el siguiente. Los cierres anteriores al registro de movimientos requieren conciliación cuando todavía están pendientes.
+- Los insumos de terceros pueden indicar un código AT verificado por la ficha de Inventario o un tipo resuelto mediante `INVENTARIO_TERCERO_POR_TIPO`.
+- Las pruebas de calidad exigen el 80 % de cobertura (`py -m pytest --cov=app --cov-report=term-missing --cov-fail-under=80`).
+
 - No se envía una cabecera `Idempotency-Key`: el contrato disponible no la define.
 - La cola persistente no está implementada. La consulta de fórmula es asíncrona a nivel HTTP, pero no utiliza un broker ni un worker durable.
 - `modo=urgencia` aún no ordena por existencia física de producto terminado: requiere el contrato correspondiente de Inventario.

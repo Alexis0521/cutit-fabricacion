@@ -37,6 +37,10 @@ class FabricacionRepository:
             "started_at": entity.started_at,
             "closed_at": entity.closed_at,
             "sync_attempts": entity.sync_attempts,
+            "cantidad_producida": entity.cantidad_producida,
+            "fecha_cierre": entity.fecha_cierre,
+            "inventario_ingreso_confirmado": entity.inventario_ingreso_confirmado,
+            "inventario_salida_pendiente": entity.inventario_salida_pendiente,
             "especificaciones": entity.especificaciones,
         }
         if model is None:
@@ -61,6 +65,9 @@ class FabricacionRepository:
                 estado=entity.estado,
                 sincronizacion=entity.sincronizacion,
                 closed_at=entity.closed_at,
+                cantidad_producida=entity.cantidad_producida,
+                inventario_ingreso_confirmado=entity.inventario_ingreso_confirmado,
+                inventario_salida_pendiente=entity.inventario_salida_pendiente,
                 fecha_cierre=entity.fecha_cierre,
                 referencia_fabricacion=entity.referencia_fabricacion,
                 ingreso_inventario=entity.ingreso_inventario,
@@ -108,7 +115,10 @@ class FabricacionRepository:
         entity.started_at = model.started_at
         entity.closed_at = model.closed_at
         entity.sync_attempts = model.sync_attempts
+        entity.cantidad_producida = model.cantidad_producida
         entity.fecha_cierre = model.fecha_cierre
+        entity.inventario_ingreso_confirmado = bool(model.inventario_ingreso_confirmado)
+        entity.inventario_salida_pendiente = model.inventario_salida_pendiente
         entity.referencia_fabricacion = model.referencia_fabricacion
         entity.ingreso_inventario = model.ingreso_inventario
         entity.salida_inventario = model.salida_inventario

@@ -1322,7 +1322,9 @@ async def test_cierre_sin_mapeo_tercero_es_irreversible_y_queda_pendiente(make_s
 
 @pytest.mark.anyio
 async def test_sincronizacion_legacy_requiere_conciliacion(make_service):
-    entity = make_fabricacion(sincronizacion=EstadoSincronizacion.NO_SINCRONIZADO)
+    entity = make_fabricacion(
+        estado=EstadoFabricacion.CERRADA, sincronizacion=EstadoSincronizacion.NO_SINCRONIZADO
+    )
     service, repository, _, inventario = make_service(entity)
     with pytest.raises(DomainError, match="conciliación"):
         await service.sincronizar(entity.id)
