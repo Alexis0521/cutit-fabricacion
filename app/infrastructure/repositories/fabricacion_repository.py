@@ -1,6 +1,7 @@
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
+from app.core.exceptions import DomainError
 from app.domain.entities.fabricacion import Fabricacion
 from app.infrastructure.database.models import FabricacionModel, SecuenciaOrdenModel
 
@@ -38,6 +39,8 @@ class FabricacionRepository:
             "sync_attempts": entity.sync_attempts,
             "cantidad_producida": entity.cantidad_producida,
             "fecha_cierre": entity.fecha_cierre,
+            "inventario_ingreso_confirmado": entity.inventario_ingreso_confirmado,
+            "inventario_salida_pendiente": entity.inventario_salida_pendiente,
             "especificaciones": entity.especificaciones,
         }
         if model is None:
@@ -49,6 +52,36 @@ class FabricacionRepository:
         self.db.commit()
         self.db.refresh(model)
         return self.to_entity(model)
+
+    def save_cierre(self, entity: Fabricacion) -> None:
+        revision = entity.revision_cierre
+        stmt = (
+            update(FabricacionModel)
+            .where(
+                FabricacionModel.id == entity.id,
+                FabricacionModel.revision_cierre == revision,
+            )
+            .values(
+                estado=entity.estado,
+                sincronizacion=entity.sincronizacion,
+                closed_at=entity.closed_at,
+                cantidad_producida=entity.cantidad_producida,
+                inventario_ingreso_confirmado=entity.inventario_ingreso_confirmado,
+                inventario_salida_pendiente=entity.inventario_salida_pendiente,
+                fecha_cierre=entity.fecha_cierre,
+                referencia_fabricacion=entity.referencia_fabricacion,
+                ingreso_inventario=entity.ingreso_inventario,
+                salida_inventario=entity.salida_inventario,
+                sync_attempts=entity.sync_attempts,
+                revision_cierre=revision + 1,
+            )
+            .returning(FabricacionModel.id)
+        )
+        if self.db.execute(stmt).scalar_one_or_none() is None:
+            self.db.rollback()
+            raise DomainError("El cierre fue actualizado por otra solicitud", 409)
+        self.db.commit()
+        entity.revision_cierre += 1
 
     def get(self, fabricacion_id: str) -> Fabricacion | None:
         model = self.db.get(FabricacionModel, fabricacion_id)
@@ -84,4 +117,10 @@ class FabricacionRepository:
         entity.sync_attempts = model.sync_attempts
         entity.cantidad_producida = model.cantidad_producida
         entity.fecha_cierre = model.fecha_cierre
+        entity.inventario_ingreso_confirmado = bool(model.inventario_ingreso_confirmado)
+        entity.inventario_salida_pendiente = model.inventario_salida_pendiente
+        entity.referencia_fabricacion = model.referencia_fabricacion
+        entity.ingreso_inventario = model.ingreso_inventario
+        entity.salida_inventario = model.salida_inventario
+        entity.revision_cierre = model.revision_cierre
         return entity

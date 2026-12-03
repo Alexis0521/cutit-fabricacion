@@ -19,6 +19,8 @@ __pycache__/
 .coverage
 .coverage.*
 htmlcov/
+coverage.xml
+test.db
 
 # Herramientas
 .ruff_cache/
@@ -40,6 +42,3 @@ Desktop.ini
 
 # SonarQube
 .scannerwork/
-
-# Reporte de cobertura generado por Pytest
-coverage.xml

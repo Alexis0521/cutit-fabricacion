@@ -4,7 +4,7 @@ Arquetipo básico basado en Python 3.11, FastAPI y PostgreSQL 16.
 
 ## Alcance
 
-Implementa el flujo básico de registro, validación, inicio, consulta de fórmula, cierre y reintento de sincronización. Incluye listado paginado, detalle, healthcheck y creación desde callback autenticado con API Key.
+Implementa el flujo básico de registro, validación, inicio, consulta de fórmula, cierre y reintento de sincronización. Incluye listado paginado, detalle, healthcheck y recepción idempotente de callbacks firmados.
 
 ## Requisitos
 
@@ -38,19 +38,34 @@ Los puertos y credenciales se configuran mediante variables de entorno; no se de
 
 `EXTERNAL_MODE=http` utiliza las URLs configuradas:
 
-- Materiales: `GET {MATERIALES_BASE_URL}/materiales/{id}` consulta un material. `GET {MATERIALES_BASE_URL}/formulas/{id}` consulta una fórmula; Fabricación solo permite iniciar una orden cuando el estado recibido es `APROBADA`.
-- Inventario: se consulta `GET {INVENTARIO_BASE_URL}/inventario/materias-primas` y `GET {INVENTARIO_BASE_URL}/inventario/articulos-terceros`, enviando el filtro opcional `Buscar`. Se espera una lista de artículos con `codigo` y `existencias`; materias primas también pueden incluir `unidadMedida`.
-- Cierre de fabricación (HU_CSFAB_02): `POST {INVENTARIO_BASE_URL}/inventario` reporta, en una sola llamada, el ingreso del producto terminado y dispara los descuentos de materia prima (según la fórmula del producto) y de insumos de terceros declarados; **Inventario calcula y ejecuta todos los descuentos**. Cuerpo enviado: `referenciaFabricacion`, `tipoProducto`, `referenciaProducto`, `cantidad` (producida), `fecha` (de cierre, `AAAA-MM-DD`) e `insumosTerceros` (`tipo` y `cantidad`, tal como se declararon en la orden). Se confirma con HTTP 200/201 y un cuerpo sin `errores` ni `confirmado: false`; cualquier otra cosa (sin conexión, timeout, 4xx/5xx, no confirmación) deja la orden `No Sincronizado`. **Pendiente de confirmar con el equipo de Inventario** el esquema exacto del request/response (ver `InventarioClient.registrar_cierre_fabricacion`).
-- Autenticación con Inventario: si `INVENTARIO_API_KEY` está definida se envía en la cabecera `INVENTARIO_API_KEY_HEADER` (por defecto `X-API-Key`) en todas las llamadas a Inventario. Defínala solo por variable de entorno/secreto; nunca en el repositorio.
-- Notificaciones: se envía `POST {NOTIFICACIONES_BASE_URL}/eventos`; el contrato de este servicio no fue proporcionado.
+- Materiales: en modo HTTP, Fabricación busca con `GET /formulas?buscar=<referenciaProducto>` y lee todas las páginas. Al registrar, consultar, validar insumos o iniciar una orden, obtiene el detalle mediante `GET /formulas/{id}` con el `formulaId` de la búsqueda. El registro y el inicio requieren estado `APROBADA`.
+- Inventario: configura `INVENTARIO_BASE_URL` y `INVENTARIO_API_KEY`. Las llamadas HTTP envían `X-API-Key`. Consulta `GET /inventario/articulos/{codigo}` para verificar existencias, tipo de artículo y unidad de materias primas. Los SKU de los componentes aprobados por Materiales son los códigos de Inventario.
+- Movimientos: `POST /inventario/ingresos/fabricacion` envía `codigo`, `cantidad`, `fecha` y `referenciaFabricacion`. `POST /inventario/salidas/fabricacion` envía `lineas` con código y cantidad, la misma fecha y referencia. Las cantidades son cadenas y la fecha externa usa DD/MM/AAAA. Las materias primas se calculan con `formula_snapshot` y la cantidad producida. Los terceros se descuentan por el total declarado, sin multiplicarlo por las unidades producidas.
+- Notificaciones: se envía `POST {NOTIFICACIONES_BASE_URL}/notificaciones` con `X-API-Key`, `tipo=CONDICION_URGENTE`, `evento`, `codigoCondicion` y `descripcion`. El registro del callback se realiza con `PUT {NOTIFICACIONES_BASE_URL}/notificaciones/callbacks`; configure `FABRICACION_CALLBACK_URL` con la URL pública HTTPS que termina en `/notificaciones/callbacks`.
+- HU_CSFAB_09: `POST /fabricaciones/desde-notificacion` recibe `{"notificacionId":"<uuid>"}` y exige un JWT con rol `GERENTE_FABRICACION`. Consulta `GET {NOTIFICACIONES_BASE_URL}/notificaciones/estado/{id}` con `X-API-Key`. Mientras la respuesta no incluya los datos requeridos para una orden, el endpoint responde 422 y no crea órdenes.
 
-**Bloqueo de integración con Materiales:** el modelo, esquema y API de Fabricación solo contienen `referenciaProducto`/`referencia_material`; no contienen el ID de fórmula ni una relación para obtenerlo. Tampoco se sabe si `referenciaProducto` es el ID del material o su SKU. No se debe tratar esa referencia como ID de `GET /materiales/{id}` ni de `GET /formulas/{id}`. En modo HTTP, registro, validación y consulta/inicio de fórmula quedan bloqueados con 503 hasta que Materiales confirme ambos vínculos y Fabricación reciba o pueda resolver esos identificadores. El modo mock no valida estas relaciones.
+Para Notificaciones configure `NOTIFICACIONES_API_KEY` y `NOTIFICACIONES_CALLBACK_SECRET` como variables de entorno (por ejemplo, en el gestor de secretos del despliegue). El secreto que devuelve el primer registro del callback se carga en el entorno del proceso; persístalo también en la configuración segura del despliegue para que sobreviva reinicios. No incluya estos valores en el repositorio ni en logs.
 
-**Pendiente con Inventario:** `insumosTerceros` solo contiene `tipo` y `cantidad` (no un código de artículo). El cierre los reporta tal cual para que Inventario los resuelva; la validación de disponibilidad (`POST /validacion`) sigue rechazando órdenes con insumos de terceros hasta acordar el campo/mapeo de código. El contrato de `POST /inventario` no documenta idempotencia: un reintento reenvía el mismo `referenciaFabricacion`, y evitar duplicados depende de que Inventario lo trate como clave de deduplicación.
+El arquetipo no contiene actualmente una regla de negocio que determine cuándo una condición es urgente. El cliente `NotificacionesClient.notificar(...)` implementa el envío para que el servicio que detecte esa condición lo invoque; no se agregó un disparador basado en observaciones ni otro criterio inventado.
 
-**Patent Sweep:** Fabricación no llama directamente a Patent Sweep ni añade endpoints para ese servicio. Materiales es responsable de solicitar la evaluación y recibir el dictamen; Fabricación consume el estado de la fórmula desde Materiales y rechaza el inicio con 409 si no es `APROBADA`.
+El callback comprueba `X-Signature` como HMAC-SHA256 hexadecimal sobre `X-Timestamp`, un punto (`.`) y el cuerpo HTTP original; compara el resultado en tiempo constante y rechaza timestamps a más de cinco minutos. `X-Notification-Id` debe coincidir con el UUID del JSON; los IDs recibidos se guardan para que reintentos no vuelvan a procesarse. El callback valida los datos de la notificación en el objeto `datos`, según el OpenAPI publicado por Notificaciones.
 
-Los nombres JSON documentados aquí para filtros, cantidades y campos se usan según el contrato disponible. Confirme con los equipos los esquemas OpenAPI exactos (incluidos nombres/capitalización, envoltura de las listas, componentes de fórmula, unidades y formato de `fecha`). Notificaciones sigue sin contrato adjunto.
+**Bloqueo de HU_CSFAB_09:** el OpenAPI publicado de Notificaciones no expone `GET /notificaciones/estado/{id}` (aunque el backlog lo describe). El cliente ya realiza esa consulta y trata un 404 genérico como servicio no disponible para no confundir una ruta inexistente con una notificación ausente. Además, el contrato de bajo stock disponible solo define `productoId`, `nombre`, `stockActual` y `stockMinimo`; no define el tipo de producto de Fabricación, la referencia resoluble en Materiales, la cantidad a fabricar ni las especificaciones técnicas. Tampoco está publicado cómo marcar la notificación como atendida ni cómo comparar su demanda con órdenes en proceso. Por ello, Fabricación falla de forma cerrada: no infiere una cantidad a partir del stock ni crea una orden parcial. Para completar el flujo, Notificaciones debe publicar el endpoint de detalle y el equipo debe acordar el mapeo de esos cuatro datos requeridos, la forma de resolver producto/fórmula en Materiales, la regla de cobertura de demanda y la operación para marcar la notificación atendida.
+
+**Configuración de Materiales.** En modo HTTP configura `MATERIALES_BASE_URL` y `MATERIALES_API_KEY`. El cliente envía la clave mediante `X-API-Key`. La búsqueda encuentra coincidencias por código o nombre de fórmula y no expone una relación explícita con el producto. Si el equipo confirma que `nombre` de la fórmula contiene la referencia completa del producto, habilita `MATERIALES_NOMBRE_FORMULA_ES_REFERENCIA=true`. Fabricación exige un solo nombre exacto, sin distinguir mayúsculas, y vuelve a comprobar el nombre y el ID en el detalle. Si los nombres de las fórmulas no son referencias de producto, configura los pares confirmados en `MATERIALES_FORMULA_POR_REFERENCIA` como un objeto JSON de referencia a `formulaId`. Fabricación intenta la búsqueda y comprueba en el detalle el ID configurado, incluso si la búsqueda no encuentra la referencia o la rechaza con 400. Si la búsqueda arroja resultados pero el vínculo es ambiguo o la convención no está habilitada, devuelve 409. El modo mock funciona sin esta configuración.
+
+**Verificación pendiente de HU_CSFAB_01.** El registro se ejecuta con el rol `FABRICANTE` y comprueba el estado en el detalle de la fórmula antes de guardar. El criterio 3 del backlog cita `GET /materiales/{id}`, cuyo contrato consulta insumos por `materialId`. En HTTP la referencia se valida mediante la relación producto-fórmula. Queda pendiente confirmar con el equipo de Materiales la fuente de esa relación y si existe un catálogo independiente de referencias de producto. Con una `MATERIALES_API_KEY` válida y referencias verificadas, se debe probar el listado y el detalle autenticados y comprobar que el POST devuelve 201 para una fórmula aprobada y 409, sin crear una orden, para las fórmulas pendientes o rechazadas. El OpenAPI público respondió 200 y las rutas consultadas sin clave devolvieron 401. Los insumos de terceros se guardan con su tipo y cantidad.
+
+
+**Cierre y conciliación de HU_CSFAB_02.** El Fabricante envía `cantidadProducida` (entero igual a la cantidad de la orden) y `fechaCierre` (AAAA-MM-DD, no futura). El cierre registra la fecha declarada y una referencia persistente de hasta 30 caracteres. La orden queda `Cerrada` aunque la sincronización quede `No Sincronizado`. Aplica `alembic upgrade head` antes de usar este flujo sobre una base existente.
+
+Para ingresos se acepta la referencia de producto si la ficha de Inventario la confirma como código de producto terminado. Si difiere, configura los pares confirmados en `INVENTARIO_PRODUCTO_POR_REFERENCIA`. Configura `INVENTARIO_TERCERO_POR_TIPO` con los pares confirmados de tipo declarado a código de artículo de terceros. Ambos valores son objetos JSON. Confirma esos pares con Inventario y la relación producto-fórmula con Materiales. Si falta un código verificable, el cierre permanece pendiente y la sincronización se puede reintentar tras corregirlo.
+
+Fabricación guarda el ingreso y la salida por separado. Un 201 de salida con `lineasRechazadas` vacía confirma todas las líneas. Si los rechazos se identifican con el formato numerado `Línea N:` descrito para Inventario, solo se reenvían esas líneas. El OpenAPI tipa los rechazos como cadenas. Queda pendiente comprobar con Inventario que la numeración es estable en el despliegue y que las salidas completas siempre incluyen una lista vacía. Una respuesta ambigua, un timeout después del envío o un cierre anterior sin historial requieren conciliación con Inventario antes de cualquier reenvío. La referencia permite rastrear los movimientos y no garantiza idempotencia. La fecha original se conserva en los reintentos. Inventario puede rechazar fechas fuera de su ventana admitida; acuerda con el equipo cómo conciliar esos casos y las cantidades cuya precisión excede el contrato. Las escrituras se prueban con respuestas simuladas.
+
+**Patent Sweep:** Fabricación no llama directamente a Patent Sweep ni añade endpoints para ese servicio. Materiales es responsable de solicitar la evaluación y recibir el dictamen; Fabricación consume el estado de la fórmula desde Materiales y rechaza el registro y el inicio con 409 si no es `APROBADA`.
+
+Los nombres JSON documentados aquí para filtros, cantidades y campos se usan según el contrato disponible. Confirme con los equipos los esquemas OpenAPI exactos (incluidos nombres/capitalización, envoltura de las listas, componentes de fórmula, unidades y formato de `fecha`). El contrato del backlog de Notificaciones especifica los campos principales de los callbacks, pero no define la canonicalización de firma ni el TTL de `X-Timestamp`.
 
 ## Autenticación
 
@@ -71,21 +86,25 @@ El claim `sub` identifica al usuario. Al registrar una orden, un `FABRICANTE` qu
 - `POST /fabricaciones/{id}/validacion`
 - `PATCH /fabricaciones/{id}/inicio`
 - `GET /fabricaciones/{id}/formula`
-- `POST /fabricaciones/{id}/cierre` (rol `FABRICANTE`)
-- `POST /fabricaciones/{id}/sincronizacion` (roles `ENCARGADO_ENSAMBLAJE`, `GERENTE_FABRICACION`, `FABRICANTE`)
+- `POST /fabricaciones/{id}/cierre`
+- `POST /fabricaciones/{id}/sincronizacion`
 - `GET /fabricaciones?page=1`
 - `GET /fabricaciones/{id}`
-- `POST /fabricaciones/desde-notificacion` (requiere `X-API-Key`)
+- `POST /fabricaciones/desde-notificacion` (requiere JWT con rol `GERENTE_FABRICACION`; cuerpo `{"notificacionId":"<uuid>"}`)
+- `POST /notificaciones/callbacks` (recibe webhook firmado de Notificaciones)
 - `GET /health`
 
 La modificación de órdenes acepta cantidad, especificaciones técnicas, insumos de terceros y observaciones. Las órdenes validadas regresan a Registrada si cambian datos que requieren revalidación; cambiar solo observaciones conserva el estado.
 
 ## Decisiones y limitaciones conocidas
 
-- **Cierre (HU_CSFAB_02)**: el cierre es irreversible. `POST /fabricaciones/{id}/cierre` con `{"cantidadProducida": 20, "fechaCierre": "2026-10-20"}` valida en este orden: orden existente (404 `No se encontró la orden`), estado `En Proceso` (409), `cantidadProducida` obligatoria/entera > 0/igual a la cantidad de la orden (422) y `fechaCierre` obligatoria/`AAAA-MM-DD`/no futura (422). Luego **guarda el cierre** (estado `Cerrada`, sincronización `Pendiente`, `cantidad_producida`, `fecha_cierre`, `closed_at` como fecha de registro) y recién entonces llama a Inventario: si confirma → `Sincronizado` y 200 `Orden cerrada correctamente: ...`; si no responde o no confirma → `No Sincronizado` y 200 `Orden cerrada; pendiente de sincronización con Inventario`, sin perder la información. Un error inesperado responde 500 (la orden queda `Cerrada`/`Pendiente` y puede reintentarse).
-- **Sincronización**: `POST /fabricaciones/{id}/sincronizacion` reenvía a Inventario el cierre ya guardado. 200 `Orden sincronizada con Inventario`; 503 `El módulo de Inventario no está disponible por el momento` (la orden sigue `No Sincronizado`); 404 si no existe; 409 si la orden no está cerrada o ya está sincronizada.
-- La fecha de cierre "futura" se evalúa con la fecha de negocio `UTC_OFFSET_HOURS` (por defecto `-5`, Colombia) para no rechazar cierres válidos de la noche.
-- En estas dos rutas el `{id}` no se valida por formato: un id inexistente (aunque no tenga la forma `ORD-000123`) responde 404 y no 422.
+- El cierre devuelve cantidad producida, fecha declarada y fecha de registro del servidor. Cierre y resincronización responden 404 para una orden inexistente, incluso si el identificador carece del formato habitual.
+- La migración `20261204_merge_cierre` une el historial publicado de `develop` con el de Inventario. Conserva las cantidades ya registradas y recupera la cantidad producida de cierres de `develop` cuya referencia y fecha ya estaban guardadas.
+- La fecha de negocio usa `UTC_OFFSET_HOURS` (por defecto `-5`).
+- Las salidas con más de 50 líneas se dividen en lotes. Se registra cada lote antes de enviar el siguiente. Los cierres anteriores al registro de movimientos requieren conciliación cuando todavía están pendientes.
+- Los insumos de terceros pueden indicar un código AT verificado por la ficha de Inventario o un tipo resuelto mediante `INVENTARIO_TERCERO_POR_TIPO`.
+- Las pruebas de calidad exigen el 80 % de cobertura (`py -m pytest --cov=app --cov-report=term-missing --cov-fail-under=80`).
+
 - No se envía una cabecera `Idempotency-Key`: el contrato disponible no la define.
 - La cola persistente no está implementada. La consulta de fórmula es asíncrona a nivel HTTP, pero no utiliza un broker ni un worker durable.
 - `modo=urgencia` aún no ordena por existencia física de producto terminado: requiere el contrato correspondiente de Inventario.

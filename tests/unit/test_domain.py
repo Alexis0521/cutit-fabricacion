@@ -79,6 +79,8 @@ def test_cerrar_deja_la_orden_cerrada_y_pendiente_de_sincronizar():
     assert order.fecha_cierre == date(2026, 10, 20)
     assert order.closed_at is not None
     assert order.sync_attempts == 1
+    assert order.inventario_ingreso_confirmado is False
+    assert order.inventario_salida_pendiente is None
 
 
 @pytest.mark.parametrize("estado", ["REGISTRADA", "VALIDADA", "CERRADA"])

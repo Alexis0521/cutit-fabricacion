@@ -1,128 +1,111 @@
+import re
 from datetime import date
-from typing import Any
+from decimal import Decimal, InvalidOperation
+from urllib.parse import quote
 
 import httpx
 
 from app.core.config import settings
 
-
-class InventarioNoConfirmoError(Exception):
-    """Inventario respondió, pero no confirmó todas las operaciones del cierre."""
+MATERIA_PRIMA = "MATERIA_PRIMA"
+TERCERO = "ARTICULO_TERCEROS"
+PRODUCTO_TERMINADO = "PRODUCTO_TERMINADO"
 
 
 class InventarioClient:
-    @staticmethod
-    def _headers() -> dict[str, str]:
-        if not settings.inventario_api_key:
-            return {}
-        return {settings.inventario_api_key_header: settings.inventario_api_key}
-
-    async def consultar_disponibilidad(self, codigo_material: str) -> dict:
+    async def consultar_disponibilidad(self, codigo: str) -> dict:
         if settings.external_mode == "mock":
-            return {
-                "disponible": 10000,
-                "unidadMedida": "g",
-            }
+            return {"disponible": 10000}
 
-        async with httpx.AsyncClient(
-            timeout=settings.external_timeout_seconds
-        ) as client:
-            coincidencias: list[dict[str, object]] = []
-            for endpoint in (
-                "materias-primas",
-                "articulos-terceros",
-            ):
-                response = await client.get(
-                    f"{settings.inventario_base_url}/inventario/{endpoint}",
-                    params={"Buscar": codigo_material},
-                    headers=self._headers(),
-                )
-                response.raise_for_status()
-                articulos = response.json()
-                if not isinstance(articulos, list):
-                    raise TypeError(
-                        "Inventario devolvió una lista de artículos inválida"
-                    )
-                coincidencias.extend(
-                    articulo
-                    for articulo in articulos
-                    if isinstance(articulo, dict)
-                    and articulo.get("codigo") == codigo_material
-                )
-
-        if len(coincidencias) > 1:
-            raise ValueError(
-                "El código aparece en más de un tipo de artículo de Inventario"
-            )
-        if not coincidencias:
-            return {"disponible": 0}
-
-        articulo = coincidencias[0]
-        existencias = articulo.get("existencias")
-        if (
-            isinstance(existencias, bool)
-            or not isinstance(existencias, (int, float))
-            or existencias < 0
-        ):
-            raise ValueError("Inventario devolvió existencias inválidas")
-        resultado: dict[str, int | float | str] = {"disponible": existencias}
+        respuesta = await self._solicitar("GET", f"/articulos/{quote(codigo, safe='')}")
+        respuesta.raise_for_status()
+        articulo = respuesta.json(parse_float=Decimal)
+        if not isinstance(articulo, dict) or articulo.get("codigo") != codigo:
+            raise ValueError("Ficha de Inventario inválida")
+        tipo = articulo.get("tipo")
         unidad = articulo.get("unidadMedida")
-        if unidad is not None:
-            if not isinstance(unidad, str) or not unidad.strip():
-                raise ValueError("Inventario devolvió una unidad inválida")
-            resultado["unidadMedida"] = unidad
-        return resultado
+        if tipo not in (MATERIA_PRIMA, TERCERO, PRODUCTO_TERMINADO) or (
+            tipo == MATERIA_PRIMA and (not isinstance(unidad, str) or not unidad.strip())
+        ):
+            raise ValueError("Tipo o unidad de Inventario inválidos")
+        try:
+            existencias = Decimal(str(articulo.get("existencias")))
+        except InvalidOperation as exc:
+            raise ValueError("Existencias inválidas") from exc
+        if not existencias.is_finite() or existencias < 0:
+            raise ValueError("Existencias inválidas")
+        return {"disponible": existencias, "tipo": tipo, "unidadMedida": unidad}
 
-    async def registrar_cierre_fabricacion(
-        self,
-        referencia_fabricacion: str,
-        tipo_producto: str,
-        referencia_producto: str,
-        cantidad_producida: int,
-        fecha_cierre: date,
-        insumos_terceros: list[dict[str, Any]],
-    ) -> None:
-        """POST /inventario: ingreso de producto terminado + descuentos (los calcula Inventario).
-
-        Termina sin error solo si Inventario confirma. En cualquier otro caso lanza
-        `httpx.HTTPError` (sin conexión, timeout, 4xx/5xx) o `InventarioNoConfirmoError`.
-        """
+    async def ingresar(self, referencia: str, fecha: date, codigo: str, cantidad: int) -> bool:
         if settings.external_mode == "mock":
-            return
+            return True
+        respuesta = await self._solicitar("POST", "/ingresos/fabricacion", {
+            **self._cabecera(referencia, fecha), "codigo": codigo, "cantidad": str(cantidad),
+        })
+        if respuesta.status_code == 201:
+            return True
+        if respuesta.status_code in (400, 401, 403, 404, 422):
+            return False
+        raise ValueError("Inventario no confirmó el ingreso")
 
-        payload: dict[str, Any] = {
-            "referenciaFabricacion": referencia_fabricacion,
-            "tipoProducto": tipo_producto,
-            "referenciaProducto": referencia_producto,
-            "cantidad": cantidad_producida,
-            "fecha": fecha_cierre.isoformat(),
-            "insumosTerceros": insumos_terceros,
-        }
-        async with httpx.AsyncClient(timeout=settings.external_timeout_seconds) as client:
-            response = await client.post(
-                f"{settings.inventario_base_url}/inventario",
-                json=payload,
-                headers=self._headers(),
+    async def descontar(
+        self, referencia: str, fecha: date, lineas: list[dict[str, str]],
+    ) -> tuple[list[dict[str, str]], list[str]]:
+        if settings.external_mode == "mock":
+            return [], []
+        if not 1 <= len(lineas) <= 50:
+            raise ValueError("La salida debe tener entre 1 y 50 líneas")
+        respuesta = await self._solicitar("POST", "/salidas/fabricacion", {
+            **self._cabecera(referencia, fecha), "lineas": lineas,
+        })
+        if respuesta.status_code in (400, 401, 403, 422):
+            try:
+                error = respuesta.json()
+            except ValueError:
+                return lineas, []
+            detalles = error.get("lineasRechazadas") if isinstance(error, dict) else None
+            return lineas, (
+                detalles if isinstance(detalles, list) and all(
+                    isinstance(mensaje, str) for mensaje in detalles
+                ) else []
             )
-        response.raise_for_status()
-        self._verificar_confirmacion(response)
+        if respuesta.status_code != 201:
+            raise ValueError("Inventario no confirmó la salida")
+        resultado = respuesta.json()
+        rechazadas = resultado.get("lineasRechazadas") if isinstance(resultado, dict) else None
+        if not isinstance(rechazadas, list):
+            raise TypeError("Inventario no identificó las líneas rechazadas")
+
+        indices = set()
+        for mensaje in rechazadas:
+            coincidencia = (
+                re.match(r"^Línea ([1-9][0-9]*):", mensaje)
+                if isinstance(mensaje, str) else None
+            )
+            if coincidencia is None:
+                raise ValueError("No se pudo identificar una línea rechazada")
+            indice = int(coincidencia[1]) - 1
+            if indice >= len(lineas) or indice in indices:
+                raise ValueError("Inventario devolvió una línea rechazada inválida")
+            indices.add(indice)
+        if len(indices) == len(lineas):
+            raise ValueError("Inventario devolvió un resultado contradictorio")
+        return [lineas[i] for i in sorted(indices)], rechazadas
 
     @staticmethod
-    def _verificar_confirmacion(response: httpx.Response) -> None:
-        """Valida la respuesta de Inventario (criterio 21).
+    def _cabecera(referencia: str, fecha: date) -> dict[str, str]:
+        if not 1 <= len(referencia) <= 30:
+            raise ValueError("Referencia de fabricación inválida")
+        return {"referenciaFabricacion": referencia, "fecha": fecha.strftime("%d/%m/%Y")}
 
-        AJUSTAR contra el OpenAPI real de POST /inventario: hoy se exige 200/201 y que
-        el cuerpo, si es un objeto JSON, no reporte `errores` ni `confirmado: false`.
-        """
-        if response.status_code not in (200, 201):
-            raise InventarioNoConfirmoError(
-                f"Inventario respondió {response.status_code} y no confirmó el cierre"
+    async def _solicitar(
+        self, metodo: str, ruta: str, datos: dict | None = None,
+    ) -> httpx.Response:
+        clave = settings.inventario_api_key.get_secret_value()
+        if not clave.strip():
+            raise ValueError("INVENTARIO_API_KEY no está configurada")
+        async with httpx.AsyncClient(timeout=settings.external_timeout_seconds) as client:
+            return await client.request(
+                metodo, f"{settings.inventario_base_url.rstrip('/')}/inventario{ruta}",
+                headers={"X-API-Key": clave}, json=datos,
             )
-        try:
-            cuerpo = response.json()
-        except ValueError:
-            return
-        if isinstance(cuerpo, dict) and (
-            cuerpo.get("errores") or cuerpo.get("confirmado") is False
-        ):
-            raise InventarioNoConfirmoError("Inventario reportó operaciones sin confirmar")

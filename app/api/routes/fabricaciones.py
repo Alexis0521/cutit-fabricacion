@@ -5,8 +5,8 @@ from fastapi.responses import JSONResponse
 
 from app.api.dependencies import get_fabricacion_service
 from app.application.schemas.fabricacion_schema import (
-    CierreCreate,
     CierreResult,
+    FabricacionCierre,
     FabricacionCreate,
     FabricacionRead,
     FabricacionRegistrada,
@@ -14,7 +14,6 @@ from app.application.schemas.fabricacion_schema import (
     FormulaRead,
     InicioResult,
     ModificacionResult,
-    SincronizacionResult,
     ValidacionError,
     ValidacionResult,
 )
@@ -55,27 +54,22 @@ MSG_SINCRONIZADA = "Orden sincronizada con Inventario"
 
 @router.post("", response_model=FabricacionRegistrada, status_code=201)
 async def registrar(
-    data: FabricacionCreate,
+    data: FabricacionCreate | None = None,
     service: FabricacionService = Depends(get_fabricacion_service),
-    usuario: dict = Depends(
-        require_roles("FABRICANTE", "GERENTE_FABRICACION")
-    ),
+    usuario: dict = Depends(require_roles("FABRICANTE")),
 ) -> FabricacionRegistrada:
-    fabricante_id = None
-    if usuario.get("role") == "FABRICANTE":
-        identidad_fabricante = usuario.get("sub")
-        if (
-            not isinstance(identidad_fabricante, str)
-            or not identidad_fabricante.strip()
-        ):
-            raise HTTPException(
-                status_code=403,
-                detail="El token no identifica al fabricante",
-            )
-        fabricante_id = identidad_fabricante
+    fabricante_id = usuario.get("sub")
+    if not isinstance(fabricante_id, str) or not fabricante_id.strip():
+        raise HTTPException(
+            status_code=403,
+            detail="El token no identifica al fabricante",
+        )
 
     try:
-        entity = await service.registrar(data, fabricante_id=fabricante_id)
+        entity = await service.registrar(
+            data if data is not None else FabricacionCreate(),
+            fabricante_id=fabricante_id,
+        )
     except DomainError:
         raise
     except Exception as exc:
@@ -202,7 +196,7 @@ async def formula(
 )
 async def cerrar(
     fabricacion_id: OrdenIdExistente,
-    data: CierreCreate | None = None,
+    data: FabricacionCierre | None = None,
     service: FabricacionService = Depends(get_fabricacion_service),
     _: dict = Depends(require_roles("FABRICANTE")),
 ) -> CierreResult:
@@ -216,9 +210,7 @@ async def cerrar(
     sincronizada = fabricacion.sincronizacion == EstadoSincronizacion.SINCRONIZADO
     return CierreResult(
         mensaje=MSG_CIERRE_SINCRONIZADO if sincronizada else MSG_CIERRE_PENDIENTE,
-        id=fabricacion.id,
-        estado=fabricacion.estado,
-        sincronizacion=fabricacion.sincronizacion,
+        **FabricacionRead.model_validate(fabricacion).model_dump(),
         cantidadProducida=fabricacion.cantidad_producida,
         fechaCierre=fabricacion.fecha_cierre,
         fechaRegistro=fabricacion.closed_at,
@@ -227,7 +219,7 @@ async def cerrar(
 
 @router.post(
     "/{fabricacion_id}/sincronizacion",
-    response_model=SincronizacionResult,
+    response_model=CierreResult,
     summary="Reintentar la sincronización de una orden cerrada con Inventario",
 )
 async def sincronizar(
@@ -236,7 +228,7 @@ async def sincronizar(
     _: dict = Depends(
         require_roles("ENCARGADO_ENSAMBLAJE", "GERENTE_FABRICACION", "FABRICANTE")
     ),
-) -> SincronizacionResult:
+) -> CierreResult:
     try:
         fabricacion = await service.sincronizar(fabricacion_id)
     except DomainError:
@@ -244,11 +236,12 @@ async def sincronizar(
     except Exception as exc:
         raise DomainError(MSG_ERROR_INESPERADO, 500) from exc
 
-    return SincronizacionResult(
+    return CierreResult(
+        **FabricacionRead.model_validate(fabricacion).model_dump(),
         mensaje=MSG_SINCRONIZADA,
-        id=fabricacion.id,
-        estado=fabricacion.estado,
-        sincronizacion=fabricacion.sincronizacion,
+        cantidadProducida=fabricacion.cantidad_producida,
+        fechaCierre=fabricacion.fecha_cierre,
+        fechaRegistro=fabricacion.closed_at,
     )
 
 

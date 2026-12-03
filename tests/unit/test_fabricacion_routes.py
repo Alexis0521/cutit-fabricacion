@@ -133,13 +133,14 @@ def test_registrar_assigns_order_to_authenticated_manufacturer(api_client):
     )
 
     assert response.status_code == 201
-    assert service.registrar.await_args.args[0].model_dump().get("fabricante_id") is None
+    assert service.registrar.await_args.args[0].model_dump().get(
+        "fabricante_id"
+    ) is None
     assert service.registrar.await_args.kwargs["fabricante_id"] == "fab-1"
 
 
-def test_gerente_cannot_assign_unverified_manufacturer_when_registering(api_client):
+def test_gerente_no_puede_registrar_orden(api_client):
     client, service = api_client
-    service.registrar.return_value = make_fabricacion()
 
     response = client.post(
         "/fabricaciones",
@@ -151,14 +152,16 @@ def test_gerente_cannot_assign_unverified_manufacturer_when_registering(api_clie
         },
     )
 
-    assert response.status_code == 201
-    assert service.registrar.await_args.args[0].model_dump().get("fabricante_id") is None
-    assert service.registrar.await_args.kwargs["fabricante_id"] is None
+    assert response.status_code == 403
+    assert response.json() == {"detail": "No tiene autorización para realizar esta operación"}
+    service.registrar.assert_not_awaited()
 
 
 def test_manufacturer_without_subject_cannot_register_order(api_client):
     client, service = api_client
-    app.dependency_overrides[current_user] = lambda: {"role": "FABRICANTE"}
+    app.dependency_overrides[current_user] = lambda: {
+        "role": "FABRICANTE"
+    }
 
     response = client.post(
         "/fabricaciones",
@@ -201,7 +204,9 @@ def test_modificar_acepta_campos_editables(api_client, payload):
     }
     service.modificar.assert_called_once()
     assert service.modificar.call_args.args[0] == entity.id
-    assert service.modificar.call_args.args[1].model_dump(exclude_unset=True) == payload
+    assert service.modificar.call_args.args[1].model_dump(
+        exclude_unset=True
+    ) == payload
 
 
 def test_modificar_permite_fabricante_autenticado(api_client):
@@ -407,11 +412,15 @@ def test_registrar_sin_credenciales_devuelve_401():
 def test_validar_returns_available_result(api_client):
     client, service = api_client
 
-    entity = make_fabricacion(estado=EstadoFabricacion.VALIDADA)
+    entity = make_fabricacion(
+        estado=EstadoFabricacion.VALIDADA
+    )
 
     service.validar.return_value = (entity, [])
 
-    response = client.post(f"/fabricaciones/{entity.id}/validacion")
+    response = client.post(
+        f"/fabricaciones/{entity.id}/validacion"
+    )
 
     assert response.status_code == 200
 
@@ -438,7 +447,9 @@ def test_validar_returns_missing_inventory_items(api_client):
 
     service.validar.return_value = (entity, [missing])
 
-    response = client.post(f"/fabricaciones/{entity.id}/validacion")
+    response = client.post(
+        f"/fabricaciones/{entity.id}/validacion"
+    )
 
     assert response.status_code == 409
 
@@ -456,10 +467,14 @@ def test_validar_rechaza_estado_incorrecto(api_client):
         409,
     )
 
-    response = client.post(f"/fabricaciones/{ID_ORDEN}/validacion")
+    response = client.post(
+        f"/fabricaciones/{ID_ORDEN}/validacion"
+    )
 
     assert response.status_code == 409
-    assert response.json() == {"detail": "Solo se pueden validar órdenes en estado Registrada"}
+    assert response.json() == {
+        "detail": "Solo se pueden validar órdenes en estado Registrada"
+    }
 
 
 @pytest.mark.parametrize(
@@ -469,11 +484,15 @@ def test_validar_rechaza_estado_incorrecto(api_client):
 def test_validar_modulo_no_disponible(api_client, modulo):
     client, service = api_client
 
-    mensaje = f"El módulo de {modulo} no está disponible por el momento"
+    mensaje = (
+        f"El módulo de {modulo} no está disponible por el momento"
+    )
 
     service.validar.side_effect = DomainError(mensaje, 503)
 
-    response = client.post(f"/fabricaciones/{ID_ORDEN}/validacion")
+    response = client.post(
+        f"/fabricaciones/{ID_ORDEN}/validacion"
+    )
 
     assert response.status_code == 503
     assert response.json() == {"detail": mensaje}
@@ -482,9 +501,13 @@ def test_validar_modulo_no_disponible(api_client, modulo):
 def test_validar_error_inesperado(api_client):
     client, service = api_client
 
-    service.validar.side_effect = RuntimeError("Error inesperado")
+    service.validar.side_effect = RuntimeError(
+        "Error inesperado"
+    )
 
-    response = client.post(f"/fabricaciones/{ID_ORDEN}/validacion")
+    response = client.post(
+        f"/fabricaciones/{ID_ORDEN}/validacion"
+    )
 
     assert response.status_code == 500
 
@@ -597,7 +620,9 @@ def test_iniciar_rechaza_fabricante_no_asignado(api_client):
 def test_formula_returns_current_formula(api_client):
     client, service = api_client
 
-    app.dependency_overrides[current_user] = lambda: {"role": "FABRICANTE"}
+    app.dependency_overrides[current_user] = lambda: {
+        "role": "FABRICANTE"
+    }
 
     entity_id = ID_ORDEN
 
@@ -624,7 +649,9 @@ def test_formula_returns_current_formula(api_client):
 
 def test_formula_returns_service_conflict_for_unavailable_formula(api_client):
     client, service = api_client
-    app.dependency_overrides[current_user] = lambda: {"role": "FABRICANTE"}
+    app.dependency_overrides[current_user] = lambda: {
+    "role": "FABRICANTE"
+    }
     entity_id = ID_ORDEN
     service.formula.side_effect = DomainError("La fórmula está incompleta", 409)
 
@@ -664,6 +691,7 @@ def test_cerrar_sincronizada_devuelve_200_con_mensaje_de_exito(api_client):
 
     assert response.status_code == 200
     assert response.json() == {
+        **fabricacion_json(entity),
         "mensaje": (
             "Orden cerrada correctamente: inventario de producto terminado actualizado "
             "y materiales descontados"
@@ -795,7 +823,9 @@ def test_cierre_y_sincronizacion_con_token_invalido_devuelven_401(api_client, en
     assert response.json() == {"detail": "Acceso no autorizado"}
 
 
-@pytest.mark.parametrize("role", ["ENCARGADO_ENSAMBLAJE", "GERENTE_FABRICACION", "FABRICANTE"])
+@pytest.mark.parametrize(
+    "role", ["ENCARGADO_ENSAMBLAJE", "GERENTE_FABRICACION", "FABRICANTE"]
+)
 def test_sincronizar_devuelve_200_para_los_tres_roles_autorizados(api_client, role):
     client, service = api_client
     como_rol(role)
@@ -806,10 +836,14 @@ def test_sincronizar_devuelve_200_para_los_tres_roles_autorizados(api_client, ro
 
     assert response.status_code == 200
     assert response.json() == {
+        **fabricacion_json(entity),
         "mensaje": "Orden sincronizada con Inventario",
         "id": "ORD-000123",
         "estado": "Cerrada",
         "sincronizacion": "Sincronizado",
+        "cantidadProducida": 3,
+        "fechaCierre": "2026-10-20",
+        "fechaRegistro": "2026-10-20T15:00:00Z",
     }
     service.sincronizar.assert_awaited_once_with(entity.id)
 
@@ -912,7 +946,9 @@ def test_endpoint_enforces_role_permissions(api_client):
     response = client.post(f"/fabricaciones/{ID_ORDEN}/sincronizacion")
 
     assert response.status_code == 403
-    assert response.json() == {"detail": "No tiene autorización para realizar esta operación"}
+    assert response.json() == {
+        "detail": "No tiene autorización para realizar esta operación"
+    }
     service.sincronizar.assert_not_awaited()
 
 
@@ -924,7 +960,9 @@ def test_endpoint_enforces_role_permissions(api_client):
         ("PATCH", "inicio"),
     ],
 )
-def test_hu03_hu04_rechazan_acceso_sin_credenciales(api_client, method, endpoint):
+def test_hu03_hu04_rechazan_acceso_sin_credenciales(
+    api_client, method, endpoint
+):
     client, service = api_client
 
     app.dependency_overrides.pop(current_user, None)
@@ -935,7 +973,9 @@ def test_hu03_hu04_rechazan_acceso_sin_credenciales(api_client, method, endpoint
     )
 
     assert response.status_code == 401
-    assert response.json() == {"detail": "Acceso no autorizado"}
+    assert response.json() == {
+        "detail": "Acceso no autorizado"
+    }
 
     service.formula.assert_not_awaited()
     service.validar.assert_not_awaited()
@@ -950,7 +990,9 @@ def test_hu03_hu04_rechazan_acceso_sin_credenciales(api_client, method, endpoint
         ("PATCH", "inicio"),
     ],
 )
-def test_hu03_hu04_rechazan_token_invalido(api_client, method, endpoint):
+def test_hu03_hu04_rechazan_token_invalido(
+    api_client, method, endpoint
+):
     client, service = api_client
 
     app.dependency_overrides.pop(current_user, None)
@@ -962,7 +1004,9 @@ def test_hu03_hu04_rechazan_token_invalido(api_client, method, endpoint):
     )
 
     assert response.status_code == 401
-    assert response.json() == {"detail": "Acceso no autorizado"}
+    assert response.json() == {
+        "detail": "Acceso no autorizado"
+    }
 
     service.formula.assert_not_awaited()
     service.validar.assert_not_awaited()
@@ -977,10 +1021,14 @@ def test_hu03_hu04_rechazan_token_invalido(api_client, method, endpoint):
         ("PATCH", "inicio"),
     ],
 )
-def test_hu03_hu04_rechazan_rol_no_autorizado(api_client, method, endpoint):
+def test_hu03_hu04_rechazan_rol_no_autorizado(
+    api_client, method, endpoint
+):
     client, service = api_client
 
-    app.dependency_overrides[current_user] = lambda: {"role": "SIN_PERMISOS"}
+    app.dependency_overrides[current_user] = lambda: {
+        "role": "SIN_PERMISOS"
+    }
 
     response = client.request(
         method,
@@ -988,9 +1036,10 @@ def test_hu03_hu04_rechazan_rol_no_autorizado(api_client, method, endpoint):
     )
 
     assert response.status_code == 403
-    assert response.json() == {"detail": "No tiene autorización para realizar esta operación"}
+    assert response.json() == {
+        "detail": "No tiene autorización para realizar esta operación"
+    }
 
     service.formula.assert_not_awaited()
     service.validar.assert_not_awaited()
     service.iniciar.assert_not_awaited()
-

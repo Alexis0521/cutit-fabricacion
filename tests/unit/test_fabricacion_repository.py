@@ -1,8 +1,10 @@
 from datetime import date
 
+import pytest
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
 
+from app.core.exceptions import DomainError
 from app.domain.entities.fabricacion import Fabricacion
 from app.domain.enums.estados import (
     EstadoFabricacion,
@@ -58,6 +60,8 @@ def test_repository_persists_cierre_fields():
             entity = repository.save(entity)
             entity.cerrar(3, date(2026, 10, 20))
             entity.marcar_no_sincronizada()
+            entity.inventario_ingreso_confirmado = True
+            entity.inventario_salida_pendiente = [{"codigo": "MP-00002", "cantidad": 2.5}]
             repository.save(entity)
 
             loaded = repository.get(entity.id)
@@ -68,5 +72,41 @@ def test_repository_persists_cierre_fields():
         assert loaded.cantidad_producida == 3
         assert loaded.fecha_cierre == date(2026, 10, 20)
         assert loaded.closed_at is not None
+        assert loaded.inventario_ingreso_confirmado is True
+        assert loaded.inventario_salida_pendiente == [{"codigo": "MP-00002", "cantidad": 2.5}]
+    finally:
+        engine.dispose()
+
+
+def test_cierre_y_movimientos_persisten_y_una_revision_obsoleta_no_puede_reenviar():
+    engine = create_engine("sqlite:///:memory:")
+    Base.metadata.create_all(bind=engine)
+    try:
+        with Session(engine) as session:
+            repo = FabricacionRepository(session)
+            entity = repo.save(Fabricacion(
+                referencia_material="PT-00001", tipo_producto=TipoProducto.CADENA,
+                cantidad=3, estado=EstadoFabricacion.EN_PROCESO,
+            ))
+            obsoleta = repo.get(entity.id)
+            assert obsoleta is not None
+            entity.cerrar(3, date(2026, 1, 2))
+            entity.referencia_fabricacion = entity.id
+            entity.ingreso_inventario = {"estado": "confirmado", "codigo": "PT-00001"}
+            entity.salida_inventario = {"estado": "incierto", "lineas": []}
+            repo.save_cierre(entity)
+
+            with pytest.raises(DomainError) as error:
+                repo.save_cierre(obsoleta)
+            assert error.value.status_code == 409
+
+        with Session(engine) as session:
+            cargada = FabricacionRepository(session).get(entity.id)
+            assert cargada is not None
+            assert cargada.estado == EstadoFabricacion.CERRADA
+            assert cargada.fecha_cierre == date(2026, 1, 2)
+            assert cargada.referencia_fabricacion == entity.id
+            assert cargada.ingreso_inventario == entity.ingreso_inventario
+            assert cargada.salida_inventario == entity.salida_inventario
     finally:
         engine.dispose()

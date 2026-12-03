@@ -38,6 +38,16 @@ class Fabricacion:
     insumos_terceros: list[dict[str, Any]] = field(default_factory=list)
     cantidad_producida: int | None = None
     fecha_cierre: date | None = None
+    # Progreso de la sincronización con Inventario (el cierre envía dos operaciones):
+    # ingreso del producto terminado, y salida de insumos. `None` = aún sin calcular;
+    # lista = líneas que Inventario todavía no confirmó; `[]` = salida confirmada.
+    inventario_ingreso_confirmado: bool = False
+    inventario_salida_pendiente: list[dict[str, Any]] | None = None
+
+    referencia_fabricacion: str | None = None
+    ingreso_inventario: dict | None = None
+    salida_inventario: dict | None = None
+    revision_cierre: int = 0
 
     def __post_init__(self) -> None:
         if self.cantidad <= 0:
@@ -75,6 +85,8 @@ class Fabricacion:
         self.fecha_cierre = fecha_cierre
         self.estado = EstadoFabricacion.CERRADA
         self.sincronizacion = EstadoSincronizacion.PENDIENTE
+        self.inventario_ingreso_confirmado = False
+        self.inventario_salida_pendiente = None
         self.closed_at = datetime.now(UTC)
         self.sync_attempts += 1
 
