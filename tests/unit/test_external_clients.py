@@ -524,3 +524,97 @@ async def test_notificaciones_expone_error_de_conexion(install_http_handler, mon
 
     with pytest.raises(httpx.ConnectError):
         await NotificacionesClient().notificar("COND-01", "Condición urgente")
+
+
+@pytest.mark.anyio
+async def test_notificaciones_marca_como_leida(
+    install_http_handler,
+    monkeypatch,
+):
+    captured = []
+    notification_id = "0b6f1c7e-5f4e-4d62-9c1a-3f6d0f2f9a11"
+
+    expected = {
+        "mensaje": "Notificación marcada como leída"
+    }
+
+    install_http_handler(
+        lambda request: captured.append(request)
+        or httpx.Response(200, json=expected)
+    )
+
+    monkeypatch.setattr(
+        settings,
+        "notificaciones_api_key",
+        SecretStr("fabricacion-api-key"),
+    )
+
+    response = await NotificacionesClient().marcar_como_leida(
+        notification_id
+    )
+
+    request = captured[0]
+
+    assert request.method == "PATCH"
+    assert request.url.path == (
+        f"/notificaciones/estado/{notification_id}/leida"
+    )
+    assert request.headers["X-API-Key"] == "fabricacion-api-key"
+    assert response == expected
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("status_code", [401, 403, 404, 500, 503])
+async def test_marcar_como_leida_expone_error_http(
+    install_http_handler,
+    monkeypatch,
+    status_code,
+):
+    install_http_handler(
+        lambda request: httpx.Response(status_code)
+    )
+
+    monkeypatch.setattr(
+        settings,
+        "notificaciones_api_key",
+        SecretStr("fabricacion-api-key"),
+    )
+
+    with pytest.raises(httpx.HTTPStatusError) as error:
+        await NotificacionesClient().marcar_como_leida(
+            "notification-id"
+        )
+
+    assert error.value.response.status_code == status_code
+
+
+@pytest.mark.anyio
+async def test_marcar_como_leida_en_modo_mock(monkeypatch):
+    monkeypatch.setattr(settings, "external_mode", "mock")
+
+    result = await NotificacionesClient().marcar_como_leida(
+        "notification-id"
+    )
+
+    assert result is None
+
+
+@pytest.mark.anyio
+async def test_marcar_como_leida_rechaza_respuesta_invalida(
+    install_http_handler,
+    monkeypatch,
+):
+    install_http_handler(
+        lambda request: httpx.Response(200, json=[])
+    )
+
+    monkeypatch.setattr(
+        settings,
+        "notificaciones_api_key",
+        SecretStr("fabricacion-api-key"),
+    )
+
+    with pytest.raises(TypeError, match="respuesta inválida"):
+        await NotificacionesClient().marcar_como_leida(
+            "notification-id"
+        )
