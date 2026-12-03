@@ -30,6 +30,12 @@ Los puertos y credenciales se configuran mediante variables de entorno; no se de
 4. Verifica los tipos con Mypy: `py -m mypy --disallow-untyped-defs app`.
 5. Ejecutar todas las comprobaciones de cobertura, incluyendo el mínimo del 80 %: `py -m pytest --cov=app --cov-report=term-missing --cov-fail-under=80`
 
+## Despliegue en AWS
+
+El pipeline publica las imágenes tras las pruebas, la cobertura y el Quality Gate de SonarCloud. Solo los pushes a `main` despliegan en EC2. El servidor usa el SHA para descargar la imagen, ejecutar `alembic upgrade head` y esperar a que la API responda en `/health`. Tras esa comprobación, el script persiste un solo `IMAGE_TAG` en el `.env` del servidor. Una recreación manual desde el directorio de despliegue usa ese SHA. Para desarrollo local, configura `IMAGE_TAG=latest` como indica `.env.example`.
+
+La migración se ejecuta con la imagen candidata mientras la API anterior sigue activa. Las revisiones deben ser compatibles con ambas versiones durante esa transición. Distribuye los cambios incompatibles en despliegues separados: primero amplía el esquema y después retira lo que la API anterior usaba. Si falla la migración, el pipeline no recrea la API. Si falla el arranque o la salud, se conserva el último SHA confirmado y se requiere revisar el estado del esquema y corregir hacia adelante. El pipeline no ejecuta downgrades ni arranca automáticamente una imagen anterior. Evita recrear manualmente con el tag anterior hasta comprobar su compatibilidad con el esquema resultante.
+
 ## Modo mock
 
 `EXTERNAL_MODE=mock` habilita respuestas locales simplificadas para probar el flujo sin disponer de los servicios externos. El mock no representa los contratos reales ni simula faltantes de inventario.
