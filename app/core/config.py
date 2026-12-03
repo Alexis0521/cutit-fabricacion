@@ -18,6 +18,7 @@ class Settings(BaseSettings):
     inventario_tercero_por_tipo: dict[str, str] = Field(default_factory=dict)
     notificaciones_base_url: str
     external_timeout_seconds: float = 5
+    utc_offset_hours: int = Field(default=-5, ge=-23, le=23)
     external_mode: str = "mock"
     callback_api_key: str
     notificaciones_api_key: SecretStr = SecretStr("")

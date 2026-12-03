@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import UTC, date, datetime
 from unittest.mock import Mock
 from uuid import uuid4
 
@@ -661,66 +661,219 @@ def test_formula_returns_service_conflict_for_unavailable_formula(api_client):
     assert response.json() == {"detail": "La fórmula está incompleta"}
 
 
-def test_cerrar_returns_closed_fabricacion(api_client):
-    client, service = api_client
+CIERRE_JSON = {"cantidadProducida": 3, "fechaCierre": "2026-10-20"}
+MSG_ERROR_500 = "La operación no pudo completarse, intente nuevamente más tarde"
+
+
+def make_cerrada(sincronizacion: EstadoSincronizacion) -> Fabricacion:
     entity = make_fabricacion(
         estado=EstadoFabricacion.CERRADA,
-        sincronizacion=EstadoSincronizacion.SINCRONIZADO,
+        sincronizacion=sincronizacion,
         formula_snapshot={"version": "2", "items": [{"codigo": "ACERO"}]},
     )
-    app.dependency_overrides[current_user] = lambda: {"role": "FABRICANTE"}
+    entity.cantidad_producida = 3
+    entity.fecha_cierre = date(2026, 10, 20)
+    entity.closed_at = datetime(2026, 10, 20, 15, 0, tzinfo=UTC)
+    return entity
+
+
+def como_rol(role: str) -> None:
+    app.dependency_overrides[current_user] = lambda: {"role": role, "sub": "usuario-1"}
+
+
+def test_cerrar_sincronizada_devuelve_200_con_mensaje_de_exito(api_client):
+    client, service = api_client
+    como_rol("FABRICANTE")
+    entity = make_cerrada(EstadoSincronizacion.SINCRONIZADO)
     service.cerrar.return_value = entity
 
-    response = client.post(f"/fabricaciones/{entity.id}/cierre")
+    response = client.post(f"/fabricaciones/{entity.id}/cierre", json=CIERRE_JSON)
 
     assert response.status_code == 200
     assert response.json() == {
         **fabricacion_json(entity),
-        "mensaje": "Orden cerrada correctamente: inventario de producto terminado actualizado y materiales descontados",
+        "mensaje": (
+            "Orden cerrada correctamente: inventario de producto terminado actualizado "
+            "y materiales descontados"
+        ),
+        "id": "ORD-000123",
+        "estado": "Cerrada",
+        "sincronizacion": "Sincronizado",
+        "cantidadProducida": 3,
+        "fechaCierre": "2026-10-20",
+        "fechaRegistro": "2026-10-20T15:00:00Z",
     }
     service.cerrar.assert_awaited_once()
-    assert service.cerrar.await_args.args[0] == entity.id
+    id_recibido, body = service.cerrar.await_args.args
+    assert id_recibido == entity.id
+    assert (body.cantidad_producida, body.fecha_cierre) == (3, "2026-10-20")
 
 
-def test_cerrar_returns_service_conflict(api_client):
+@pytest.mark.parametrize(
+    "sincronizacion",
+    [EstadoSincronizacion.NO_SINCRONIZADO, EstadoSincronizacion.PENDIENTE],
+)
+def test_cerrar_pendiente_de_sincronizacion_devuelve_200_con_otro_mensaje(
+    api_client, sincronizacion
+):
     client, service = api_client
-    app.dependency_overrides[current_user] = lambda: {"role": "FABRICANTE"}
-    entity_id = ID_ORDEN
-    service.cerrar.side_effect = DomainError("Solo se pueden cerrar órdenes En Proceso", 409)
+    como_rol("FABRICANTE")
+    service.cerrar.return_value = make_cerrada(sincronizacion)
 
-    response = client.post(f"/fabricaciones/{entity_id}/cierre")
+    response = client.post(f"/fabricaciones/{ID_ORDEN}/cierre", json=CIERRE_JSON)
 
-    assert response.status_code == 409
-    assert response.json() == {"detail": "Solo se pueden cerrar órdenes En Proceso"}
-
-
-def test_sincronizar_returns_synchronized_fabricacion(api_client):
-    client, service = api_client
-    entity = make_fabricacion(
-        estado=EstadoFabricacion.CERRADA,
-        sincronizacion=EstadoSincronizacion.SINCRONIZADO,
-        formula_snapshot={"version": "2", "items": [{"codigo": "ACERO"}]},
+    assert response.status_code == 200
+    assert response.json()["mensaje"] == (
+        "Orden cerrada; pendiente de sincronización con Inventario"
     )
+    assert response.json()["estado"] == "Cerrada"
+    assert response.json()["sincronizacion"] == sincronizacion.value
+
+
+def test_cerrar_sin_body_delega_la_validacion_al_servicio(api_client):
+    client, service = api_client
+    como_rol("FABRICANTE")
+    service.cerrar.side_effect = DomainError("Faltan datos obligatorios", 422)
+
+    response = client.post(f"/fabricaciones/{ID_ORDEN}/cierre")
+
+    assert response.status_code == 422
+    assert response.json() == {"detail": "Faltan datos obligatorios"}
+    service.cerrar.assert_awaited_once_with(ID_ORDEN, None)
+
+
+@pytest.mark.parametrize(
+    ("status", "mensaje"),
+    [
+        (404, "No se encontró la orden"),
+        (409, "No es posible cerrar la orden en su estado actual"),
+        (422, "La cantidad producida debe ser igual a la cantidad de la orden"),
+        (422, "La fecha de cierre no puede ser una fecha futura"),
+    ],
+)
+def test_cerrar_propaga_los_errores_de_dominio(api_client, status, mensaje):
+    client, service = api_client
+    como_rol("FABRICANTE")
+    service.cerrar.side_effect = DomainError(mensaje, status)
+
+    response = client.post(f"/fabricaciones/{ID_ORDEN}/cierre", json=CIERRE_JSON)
+
+    assert response.status_code == status
+    assert response.json() == {"detail": mensaje}
+
+
+def test_cerrar_id_con_otro_formato_se_responde_404_y_no_422(api_client):
+    client, service = api_client
+    como_rol("FABRICANTE")
+    service.cerrar.side_effect = DomainError("No se encontró la orden", 404)
+
+    response = client.post("/fabricaciones/999/cierre", json=CIERRE_JSON)
+
+    assert response.status_code == 404
+    service.cerrar.assert_awaited_once()
+
+
+def test_cerrar_error_inesperado_devuelve_500(api_client):
+    client, service = api_client
+    como_rol("FABRICANTE")
+    service.cerrar.side_effect = RuntimeError("boom")
+
+    response = client.post(f"/fabricaciones/{ID_ORDEN}/cierre", json=CIERRE_JSON)
+
+    assert response.status_code == 500
+    assert response.json() == {"detail": MSG_ERROR_500}
+
+
+@pytest.mark.parametrize("role", ["GERENTE_FABRICACION", "ENCARGADO_ENSAMBLAJE", "OTRO"])
+def test_cerrar_solo_permite_el_rol_fabricante(api_client, role):
+    client, service = api_client
+    como_rol(role)
+
+    response = client.post(f"/fabricaciones/{ID_ORDEN}/cierre", json=CIERRE_JSON)
+
+    assert response.status_code == 403
+    assert response.json() == {"detail": "No tiene autorización para realizar esta operación"}
+    service.cerrar.assert_not_awaited()
+
+
+@pytest.mark.parametrize("endpoint", ["cierre", "sincronizacion"])
+def test_cierre_y_sincronizacion_sin_credenciales_devuelven_401(api_client, endpoint):
+    client, service = api_client
+    app.dependency_overrides.pop(current_user, None)
+
+    response = client.post(f"/fabricaciones/{ID_ORDEN}/{endpoint}")
+
+    assert response.status_code == 401
+    assert response.json() == {"detail": "Acceso no autorizado"}
+    service.cerrar.assert_not_awaited()
+    service.sincronizar.assert_not_awaited()
+
+
+@pytest.mark.parametrize("endpoint", ["cierre", "sincronizacion"])
+def test_cierre_y_sincronizacion_con_token_invalido_devuelven_401(api_client, endpoint):
+    client, _ = api_client
+    app.dependency_overrides.pop(current_user, None)
+
+    response = client.post(
+        f"/fabricaciones/{ID_ORDEN}/{endpoint}",
+        headers={"Authorization": "Bearer token-invalido"},
+    )
+
+    assert response.status_code == 401
+    assert response.json() == {"detail": "Acceso no autorizado"}
+
+
+@pytest.mark.parametrize(
+    "role", ["ENCARGADO_ENSAMBLAJE", "GERENTE_FABRICACION", "FABRICANTE"]
+)
+def test_sincronizar_devuelve_200_para_los_tres_roles_autorizados(api_client, role):
+    client, service = api_client
+    como_rol(role)
+    entity = make_cerrada(EstadoSincronizacion.SINCRONIZADO)
     service.sincronizar.return_value = entity
 
     response = client.post(f"/fabricaciones/{entity.id}/sincronizacion")
 
     assert response.status_code == 200
     assert response.json() == {
-        **fabricacion_json(entity), "mensaje": "Orden sincronizada con Inventario",
+        **fabricacion_json(entity),
+        "mensaje": "Orden sincronizada con Inventario",
+        "id": "ORD-000123",
+        "estado": "Cerrada",
+        "sincronizacion": "Sincronizado",
+        "cantidadProducida": 3,
+        "fechaCierre": "2026-10-20",
+        "fechaRegistro": "2026-10-20T15:00:00Z",
     }
     service.sincronizar.assert_awaited_once_with(entity.id)
 
 
-def test_sincronizar_returns_not_found_for_missing_fabricacion(api_client):
+@pytest.mark.parametrize(
+    ("status", "mensaje"),
+    [
+        (404, "No se encontró la orden"),
+        (409, "La orden no requiere sincronización"),
+        (503, "El módulo de Inventario no está disponible por el momento"),
+    ],
+)
+def test_sincronizar_propaga_los_errores_de_dominio(api_client, status, mensaje):
     client, service = api_client
-    entity_id = ID_ORDEN
-    service.sincronizar.side_effect = DomainError("Fabricación no encontrada", 404)
+    service.sincronizar.side_effect = DomainError(mensaje, status)
 
-    response = client.post(f"/fabricaciones/{entity_id}/sincronizacion")
+    response = client.post(f"/fabricaciones/{ID_ORDEN}/sincronizacion")
 
-    assert response.status_code == 404
-    assert response.json() == {"detail": "Fabricación no encontrada"}
+    assert response.status_code == status
+    assert response.json() == {"detail": mensaje}
+
+
+def test_sincronizar_error_inesperado_devuelve_500(api_client):
+    client, service = api_client
+    service.sincronizar.side_effect = RuntimeError("boom")
+
+    response = client.post(f"/fabricaciones/{ID_ORDEN}/sincronizacion")
+
+    assert response.status_code == 500
+    assert response.json() == {"detail": MSG_ERROR_500}
 
 
 def test_listar_returns_items_and_passes_filters(api_client):
@@ -788,7 +941,7 @@ def test_endpoints_reject_invalid_fabricacion_id(api_client):
 
 def test_endpoint_enforces_role_permissions(api_client):
     client, service = api_client
-    app.dependency_overrides[current_user] = lambda: {"role": "VENTAS"}
+    app.dependency_overrides[current_user] = lambda: {"role": "SIN_PERMISOS"}
 
     response = client.post(f"/fabricaciones/{ID_ORDEN}/sincronizacion")
 

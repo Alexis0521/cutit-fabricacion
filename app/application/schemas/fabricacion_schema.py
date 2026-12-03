@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import date, datetime
 from typing import Any
 from uuid import UUID
 
@@ -97,12 +97,17 @@ class FabricacionRead(BaseModel):
 
 
 class FabricacionCierre(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
     cantidad_producida: Any = Field(default=None, alias="cantidadProducida")
     fecha_cierre: Any = Field(default=None, alias="fechaCierre")
 
 
 class CierreResult(FabricacionRead):
     mensaje: str
+    cantidadProducida: int | None = None
+    fechaCierre: date | None = None
+    fechaRegistro: datetime | None = None
 
 
 class InicioResult(FabricacionRead):
