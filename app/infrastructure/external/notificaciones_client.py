@@ -32,6 +32,41 @@ class NotificacionesClient:
                 raise TypeError("Notificaciones devolvió una respuesta inválida")
             return result
 
+    async def marcar_como_leida(
+        self, notificacion_id: str
+    ) -> dict[str, object] | None:
+        if settings.external_mode == "mock":
+            return None
+
+        notification_id = quote(notificacion_id, safe="")
+
+        async with httpx.AsyncClient(
+            timeout=settings.external_timeout_seconds
+        ) as client:
+            response = await client.patch(
+                f"{settings.notificaciones_base_url.rstrip('/')}"
+                f"/notificaciones/estado/{notification_id}/leida",
+                headers=self._api_key_header(),
+            )
+
+            response.raise_for_status()
+
+            if response.status_code != 200:
+                raise httpx.HTTPStatusError(
+                    "Notificaciones devolvió un estado inesperado",
+                    request=response.request,
+                    response=response,
+                )
+
+            result = response.json()
+
+            if not isinstance(result, dict):
+                raise TypeError(
+                    "Notificaciones devolvió una respuesta inválida"
+                )
+
+            return result
+
     async def notificar(
         self,
         codigo_condicion: str,
