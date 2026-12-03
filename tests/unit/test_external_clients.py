@@ -1,6 +1,7 @@
 import json
 import os
-from datetime import UTC, datetime
+from datetime import date
+from decimal import Decimal
 
 import httpx
 import pytest
@@ -34,15 +35,21 @@ def anyio_backend() -> str:
 
 @pytest.mark.anyio
 async def test_materiales_consulta_material_y_formula_en_rutas_separadas(
-    install_http_handler,
+    install_http_handler, monkeypatch,
 ):
+    monkeypatch.setenv("MATERIALES_API_KEY", "materiales-key")
+    monkeypatch.setattr(settings, "materiales_api_key", type(settings)().materiales_api_key)
     requests = []
 
     def handler(request):
         requests.append(request)
         return httpx.Response(
             200,
-            json={"id": "FORM-1", "estado": "APROBADA", "version": "1"},
+            json=(
+                {"materialId": "MAT-1"}
+                if request.url.path.startswith("/materiales/")
+                else {"formulaId": "FORM-1", "estado": "APROBADA", "version": 1}
+            ),
         )
 
     install_http_handler(handler)
@@ -51,7 +58,8 @@ async def test_materiales_consulta_material_y_formula_en_rutas_separadas(
     material = await client.obtener_material("MAT-1")
     formula = await client.obtener_formula("FORM-1")
 
-    assert material["id"] == "FORM-1"
+    assert material["materialId"] == "MAT-1"
+    assert all(request.headers["X-API-Key"] == "materiales-key" for request in requests)
     assert formula["estado"] == "APROBADA"
     assert [request.url.path for request in requests] == [
         "/materiales/MAT-1",
@@ -60,129 +68,102 @@ async def test_materiales_consulta_material_y_formula_en_rutas_separadas(
 
 
 @pytest.mark.anyio
-async def test_materiales_rechaza_respuesta_no_objeto(install_http_handler):
+async def test_materiales_rechaza_respuesta_no_objeto(install_http_handler, monkeypatch):
+    monkeypatch.setattr(settings, "materiales_api_key", SecretStr("key"))
     install_http_handler(lambda request: httpx.Response(200, json=[]))
 
-    with pytest.raises(TypeError, match="respuesta inválida"):
+    with pytest.raises(TypeError, match="respuesta"):
         await MaterialesClient().obtener_material("MAT-1")
 
 
 @pytest.mark.anyio
-async def test_inventario_consulta_ambos_catalogos_con_buscar(
-    install_http_handler,
-):
-    requests = []
+async def test_materiales_busca_formulas_en_todas_las_paginas(install_http_handler, monkeypatch):
+    monkeypatch.setattr(settings, "materiales_api_key", SecretStr("key"))
+    paginas = []
 
     def handler(request):
-        requests.append(request)
-        if request.url.path.endswith("materias-primas"):
-            return httpx.Response(
-                200,
-                json=[{
-                    "codigo": "MP-1",
-                    "unidadMedida": "g",
-                    "existencias": 250,
-                }],
-            )
-        return httpx.Response(200, json=[])
+        assert request.url.path == "/formulas"
+        assert request.url.params["buscar"] == "CAD-3/8-050"
+        assert request.headers["X-API-Key"] == "key"
+        pagina = int(request.url.params["pagina"])
+        paginas.append(pagina)
+        return httpx.Response(
+            200,
+            json={
+                "pagina": pagina,
+                "totalPaginas": 2,
+                "formulas": [{"formulaId": f"form-{pagina:03d}"}],
+            },
+        )
 
     install_http_handler(handler)
-
-    result = await InventarioClient().consultar_disponibilidad("MP-1")
-
-    assert result == {"disponible": 250, "unidadMedida": "g"}
-    assert [request.url.path for request in requests] == [
-        "/inventario/materias-primas",
-        "/inventario/articulos-terceros",
+    assert await MaterialesClient().buscar_formulas("CAD-3/8-050") == [
+        {"formulaId": "form-001"},
+        {"formulaId": "form-002"},
     ]
-    assert all(request.url.params["Buscar"] == "MP-1" for request in requests)
+    assert paginas == [1, 2]
+
+
+@pytest.fixture
+def inventario_http(install_http_handler, monkeypatch):
+    monkeypatch.setattr(settings, "inventario_api_key", SecretStr("inventario-key"))
+    return install_http_handler
 
 
 @pytest.mark.anyio
-async def test_inventario_consulta_articulo_tercero_sin_inventar_unidad(
-    install_http_handler,
-):
-    def handler(request):
-        if request.url.path.endswith("articulos-terceros"):
-            return httpx.Response(
-                200,
-                json=[{"codigo": "TER-1", "existencias": 4}],
-            )
-        return httpx.Response(200, json=[])
+@pytest.mark.parametrize(
+    ("codigo", "tipo", "unidad"),
+    [("MP-00001", "MATERIA_PRIMA", "g"), ("AT-00001", "ARTICULO_TERCEROS", None)],
+)
+async def test_inventario_consulta_ficha_por_codigo(inventario_http, codigo, tipo, unidad):
+    def responder(request):
+        assert request.method == "GET"
+        assert request.url.path == f"/inventario/articulos/{codigo}"
+        assert request.headers["X-API-Key"] == "inventario-key"
+        return httpx.Response(
+            200,
+            json={"codigo": codigo, "tipo": tipo, "unidadMedida": unidad, "existencias": 10.25},
+        )
 
-    install_http_handler(handler)
-
-    assert await InventarioClient().consultar_disponibilidad("TER-1") == {
-        "disponible": 4
+    inventario_http(responder)
+    assert await InventarioClient().consultar_disponibilidad(codigo) == {
+        "disponible": Decimal("10.25"), "tipo": tipo, "unidadMedida": unidad,
     }
 
 
 @pytest.mark.anyio
-async def test_inventario_salida_envia_articulos_y_cantidades_calculadas(
-    install_http_handler,
-):
-    captured = []
+async def test_inventario_envia_ingreso_y_salida_segun_openapi(inventario_http):
+    def responder(request):
+        assert request.method == "POST"
+        assert request.headers["X-API-Key"] == "inventario-key"
+        datos = json.loads(request.content)
+        assert datos.pop("referenciaFabricacion") == "ORD-000123"
+        assert datos.pop("fecha") == "02/12/2026"
+        if request.url.path == "/inventario/ingresos/fabricacion":
+            assert datos == {"codigo": "PT-00001", "cantidad": "3"}
+            return httpx.Response(201, json={"mensaje": "Registrado"})
+        assert request.url.path == "/inventario/salidas/fabricacion"
+        assert datos == {"lineas": lineas}
+        return httpx.Response(201, json={"lineasRechazadas": ["Línea 2: stock insuficiente"]})
 
-    def handler(request):
-        captured.append(request)
-        return httpx.Response(201, json={})
-
-    install_http_handler(handler)
-    formula = {
-        "items": [
-            {"codigo": "MP-1", "cantidad": 2},
-            {"codigo": "MP-2", "cantidad": 0.25},
-        ]
-    }
-
-    await InventarioClient().descontar("ORD-000123", formula, 4)
-
-    request = captured[0]
-    assert request.method == "POST"
-    assert request.url.path == "/inventario/salidas/fabricacion"
-    assert "Idempotency-Key" not in request.headers
-    payload = request.read()
-    body = json.loads(payload)
-    assert body == {
-        "referenciaFabricacion": "ORD-000123",
-        "fecha": datetime.now(UTC).date().isoformat(),
-        "articulos": [
-            {"codigo": "MP-1", "cantidad": 8},
-            {"codigo": "MP-2", "cantidad": 1},
-        ],
-    }
-
-
-@pytest.mark.anyio
-async def test_inventario_salida_respeta_limite_de_articulos(install_http_handler):
-    requests = []
-    install_http_handler(
-        lambda request: requests.append(request) or httpx.Response(201)
+    inventario_http(responder)
+    client = InventarioClient()
+    fecha = date(2026, 12, 2)
+    lineas = [{"codigo": "MP-00001", "cantidad": "1.5"}, {"codigo": "AT-00001", "cantidad": "1"}]
+    assert await client.ingresar("ORD-000123", fecha, "PT-00001", 3)
+    assert await client.descontar("ORD-000123", fecha, lineas) == (
+        lineas[1:], ["Línea 2: stock insuficiente"],
     )
-    formula = {
-        "items": [
-            {"codigo": f"MP-{index}", "cantidad": 1}
-            for index in range(51)
-        ]
-    }
-
-    with pytest.raises(ValueError, match="entre 1 y 50"):
-        await InventarioClient().descontar("ORD-000123", formula, 1)
-
-    assert requests == []
 
 
 @pytest.mark.anyio
-async def test_inventario_no_acepta_respuesta_de_salida_distinta_de_201(
-    install_http_handler,
-):
-    install_http_handler(lambda request: httpx.Response(200))
-
-    with pytest.raises(httpx.HTTPStatusError):
+@pytest.mark.parametrize("respuesta", [{}, {"lineasRechazadas": ["Rechazada"]},
+                                     {"lineasRechazadas": ["Línea 3: inválida"]}])
+async def test_inventario_rechaza_resultado_ambiguo(inventario_http, respuesta):
+    inventario_http(lambda _: httpx.Response(201, json=respuesta))
+    with pytest.raises((TypeError, ValueError)):
         await InventarioClient().descontar(
-            "ORD-000123",
-            {"items": [{"codigo": "MP-1", "cantidad": 1}]},
-            1,
+            "ORD-000123", date(2026, 12, 2), [{"codigo": "MP-00001", "cantidad": "1"}]
         )
 
 
@@ -205,9 +186,8 @@ async def test_clientes_en_modo_mock(monkeypatch):
 
     assert await InventarioClient().consultar_disponibilidad("MP-1") == {
         "disponible": 10000,
-        "unidadMedida": "g",
     }
-    await InventarioClient().descontar("ORD-1", {"items": []}, 1)
+    assert await InventarioClient().descontar("ORD-1", date(2026, 12, 2), []) == ([], [])
     assert await MaterialesClient().obtener_material("MAT-1") == {
         "id": "MAT-1",
         "estado": "ACTIVO",
@@ -218,84 +198,17 @@ async def test_clientes_en_modo_mock(monkeypatch):
 
 
 @pytest.mark.anyio
-async def test_inventario_rechaza_respuesta_que_no_es_lista(install_http_handler):
-    install_http_handler(lambda request: httpx.Response(200, json={"codigo": "MP-1"}))
-
-    with pytest.raises(TypeError, match="lista de artículos"):
-        await InventarioClient().consultar_disponibilidad("MP-1")
-
-
-@pytest.mark.anyio
-async def test_inventario_rechaza_codigo_repetido_en_catalogos(install_http_handler):
-    install_http_handler(
-        lambda request: httpx.Response(
-            200,
-            json=[{"codigo": "MP-1", "existencias": 10}],
-        )
-    )
-
-    with pytest.raises(ValueError, match="más de un tipo"):
-        await InventarioClient().consultar_disponibilidad("MP-1")
-
-
-@pytest.mark.anyio
-@pytest.mark.parametrize(
-    ("existencias", "unidad"),
-    [
-        (True, "g"),
-        (-1, "g"),
-        ("10", "g"),
-        (10, ""),
-        (10, 123),
-    ],
-)
-async def test_inventario_rechaza_existencias_o_unidad_invalidas(
-    install_http_handler,
-    existencias,
-    unidad,
-):
-    def handler(request):
-        if request.url.path.endswith("materias-primas"):
-            return httpx.Response(
-                200,
-                json=[{
-                    "codigo": "MP-1",
-                    "existencias": existencias,
-                    "unidadMedida": unidad,
-                }],
-            )
-        return httpx.Response(200, json=[])
-
-    install_http_handler(handler)
-
+@pytest.mark.parametrize("cambios", [
+    {"existencias": -1}, {"existencias": "NaN"}, {"existencias": True},
+    {"unidadMedida": None}, {"codigo": "MP-00002"}, {"tipo": "desconocido"},
+])
+async def test_inventario_rechaza_ficha_invalida(inventario_http, cambios):
+    inventario_http(lambda _: httpx.Response(200, json={
+        "codigo": "MP-00001", "tipo": "MATERIA_PRIMA", "existencias": 1,
+        "unidadMedida": "g", **cambios,
+    }))
     with pytest.raises(ValueError):
-        await InventarioClient().consultar_disponibilidad("MP-1")
-
-
-@pytest.mark.anyio
-@pytest.mark.parametrize(
-    ("referencia", "formula", "cantidad", "mensaje"),
-    [
-        ("", {"items": [{"codigo": "MP-1", "cantidad": 1}]}, 1, "1 a 30"),
-        ("ORD-1", None, 1, "fórmula"),
-        ("ORD-1", {}, 1, "lista de artículos"),
-        ("ORD-1", {"items": ["MP-1"]}, 1, "artículo inválido"),
-        ("ORD-1", {"items": [{"codigo": "", "cantidad": 1}]}, 1, "artículo inválido"),
-        ("ORD-1", {"items": [{"codigo": "MP-1", "cantidad": True}]}, 1, "artículo inválido"),
-        ("ORD-1", {"items": [{"codigo": "MP-1", "cantidad": -1}]}, 1, "artículo inválido"),
-    ],
-)
-async def test_inventario_salida_valida_referencia_formula_y_articulos(
-    monkeypatch,
-    referencia,
-    formula,
-    cantidad,
-    mensaje,
-):
-    monkeypatch.setattr(settings, "external_mode", "http")
-
-    with pytest.raises((TypeError, ValueError), match=mensaje):
-        await InventarioClient().descontar(referencia, formula, cantidad)
+        await InventarioClient().consultar_disponibilidad("MP-00001")
 
 
 @pytest.mark.anyio

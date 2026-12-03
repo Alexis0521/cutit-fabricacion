@@ -5,6 +5,8 @@ from fastapi.responses import JSONResponse
 
 from app.api.dependencies import get_fabricacion_service
 from app.application.schemas.fabricacion_schema import (
+    CierreResult,
+    FabricacionCierre,
     FabricacionCreate,
     FabricacionRead,
     FabricacionRegistrada,
@@ -19,6 +21,7 @@ from app.application.services.fabricacion_service import FabricacionService
 from app.core.exceptions import DomainError
 from app.core.security import require_roles
 from app.domain.entities.fabricacion import Fabricacion
+from app.domain.enums.estados import EstadoSincronizacion
 
 router = APIRouter(prefix="/fabricaciones", tags=["Fabricaciones"])
 
@@ -33,30 +36,40 @@ OrdenId = Annotated[
     ),
 ]
 
+# Para cierre/sincronización un id que no existe (aunque no tenga el formato ORD-nnnnnn)
+# debe responder 404 "No se encontró la orden", no un 422 de formato.
+OrdenIdExistente = Annotated[
+    str,
+    Path(min_length=1, max_length=100, description="Ej.: ORD-000123"),
+]
+
+MSG_ERROR_INESPERADO = "La operación no pudo completarse, intente nuevamente más tarde"
+MSG_CIERRE_SINCRONIZADO = (
+    "Orden cerrada correctamente: inventario de producto terminado actualizado "
+    "y materiales descontados"
+)
+MSG_CIERRE_PENDIENTE = "Orden cerrada; pendiente de sincronización con Inventario"
+MSG_SINCRONIZADA = "Orden sincronizada con Inventario"
+
 
 @router.post("", response_model=FabricacionRegistrada, status_code=201)
 async def registrar(
-    data: FabricacionCreate,
+    data: FabricacionCreate | None = None,
     service: FabricacionService = Depends(get_fabricacion_service),
-    usuario: dict = Depends(
-        require_roles("FABRICANTE", "GERENTE_FABRICACION")
-    ),
+    usuario: dict = Depends(require_roles("FABRICANTE")),
 ) -> FabricacionRegistrada:
-    fabricante_id = None
-    if usuario.get("role") == "FABRICANTE":
-        identidad_fabricante = usuario.get("sub")
-        if (
-            not isinstance(identidad_fabricante, str)
-            or not identidad_fabricante.strip()
-        ):
-            raise HTTPException(
-                status_code=403,
-                detail="El token no identifica al fabricante",
-            )
-        fabricante_id = identidad_fabricante
+    fabricante_id = usuario.get("sub")
+    if not isinstance(fabricante_id, str) or not fabricante_id.strip():
+        raise HTTPException(
+            status_code=403,
+            detail="El token no identifica al fabricante",
+        )
 
     try:
-        entity = await service.registrar(data, fabricante_id=fabricante_id)
+        entity = await service.registrar(
+            data if data is not None else FabricacionCreate(),
+            fabricante_id=fabricante_id,
+        )
     except DomainError:
         raise
     except Exception as exc:
@@ -176,16 +189,60 @@ async def formula(
     return await service.formula(fabricacion_id)
 
 
-@router.post("/{fabricacion_id}/cierre", response_model=FabricacionRead)
-async def cerrar(fabricacion_id: OrdenId, service: FabricacionService = Depends(get_fabricacion_service),
-                 _: dict = Depends(require_roles("GERENTE_FABRICACION", "ENCARGADO_ENSAMBLAJE"))) -> Fabricacion:
-    return await service.cerrar(fabricacion_id)
+@router.post(
+    "/{fabricacion_id}/cierre",
+    response_model=CierreResult,
+    summary="Cerrar una orden de fabricación (HU_CSFAB_02)",
+)
+async def cerrar(
+    fabricacion_id: OrdenIdExistente,
+    data: FabricacionCierre | None = None,
+    service: FabricacionService = Depends(get_fabricacion_service),
+    _: dict = Depends(require_roles("FABRICANTE")),
+) -> CierreResult:
+    try:
+        fabricacion = await service.cerrar(fabricacion_id, data)
+    except DomainError:
+        raise
+    except Exception as exc:
+        raise DomainError(MSG_ERROR_INESPERADO, 500) from exc
+
+    sincronizada = fabricacion.sincronizacion == EstadoSincronizacion.SINCRONIZADO
+    return CierreResult(
+        mensaje=MSG_CIERRE_SINCRONIZADO if sincronizada else MSG_CIERRE_PENDIENTE,
+        **FabricacionRead.model_validate(fabricacion).model_dump(),
+        cantidadProducida=fabricacion.cantidad_producida,
+        fechaCierre=fabricacion.fecha_cierre,
+        fechaRegistro=fabricacion.closed_at,
+    )
 
 
-@router.post("/{fabricacion_id}/sincronizacion", response_model=FabricacionRead)
-async def sincronizar(fabricacion_id: OrdenId, service: FabricacionService = Depends(get_fabricacion_service),
-                      _: dict = Depends(require_roles("GERENTE_FABRICACION"))) -> Fabricacion:
-    return await service.sincronizar(fabricacion_id)
+@router.post(
+    "/{fabricacion_id}/sincronizacion",
+    response_model=CierreResult,
+    summary="Reintentar la sincronización de una orden cerrada con Inventario",
+)
+async def sincronizar(
+    fabricacion_id: OrdenIdExistente,
+    service: FabricacionService = Depends(get_fabricacion_service),
+    _: dict = Depends(
+        require_roles("ENCARGADO_ENSAMBLAJE", "GERENTE_FABRICACION", "FABRICANTE")
+    ),
+) -> CierreResult:
+    try:
+        fabricacion = await service.sincronizar(fabricacion_id)
+    except DomainError:
+        raise
+    except Exception as exc:
+        raise DomainError(MSG_ERROR_INESPERADO, 500) from exc
+
+    return CierreResult(
+        **FabricacionRead.model_validate(fabricacion).model_dump(),
+        mensaje=MSG_SINCRONIZADA,
+        cantidadProducida=fabricacion.cantidad_producida,
+        fechaCierre=fabricacion.fecha_cierre,
+        fechaRegistro=fabricacion.closed_at,
+    )
 
 
 @router.get("", response_model=list[FabricacionRead])
