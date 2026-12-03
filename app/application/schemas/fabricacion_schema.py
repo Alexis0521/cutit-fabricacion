@@ -96,6 +96,15 @@ class FabricacionRead(BaseModel):
     insumos_terceros: list[dict[str, Any]]
 
 
+class FabricacionCierre(BaseModel):
+    cantidad_producida: Any = Field(default=None, alias="cantidadProducida")
+    fecha_cierre: Any = Field(default=None, alias="fechaCierre")
+
+
+class CierreResult(FabricacionRead):
+    mensaje: str
+
+
 class InicioResult(FabricacionRead):
     mensaje: str
 
