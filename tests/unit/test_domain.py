@@ -1,3 +1,5 @@
+from datetime import date
+
 import pytest
 
 from app.core.exceptions import DomainError
@@ -63,10 +65,9 @@ def test_close_and_sync_state():
     order = make_order()
     order.validar()
     order.iniciar({"estado": "APROBADA", "version": "1", "items": []})
-    order.cerrar()
-    order.marcar_no_sincronizada()
-    assert order.estado == EstadoFabricacion.EN_PROCESO
-    assert order.sincronizacion == EstadoSincronizacion.NO_SINCRONIZADO
-    order.marcar_cerrada()
+    order.cerrar(date(2026, 1, 1), "ORD-000123")
     assert order.estado == EstadoFabricacion.CERRADA
-    assert order.sincronizacion == EstadoSincronizacion.SINCRONIZADO
+    assert order.sincronizacion == EstadoSincronizacion.NO_SINCRONIZADO
+    assert order.fecha_cierre == date(2026, 1, 1)
+    with pytest.raises(DomainError):
+        order.cerrar(date(2026, 1, 1), "ORD-000123")

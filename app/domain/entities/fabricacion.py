@@ -1,5 +1,5 @@
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from typing import Any
 
 from app.core.exceptions import DomainError
@@ -30,6 +30,12 @@ class Fabricacion:
     especificaciones: dict[str, Any] = field(default_factory=dict)
     insumos_terceros: list[dict[str, Any]] = field(default_factory=list)
 
+    fecha_cierre: date | None = None
+    referencia_fabricacion: str | None = None
+    ingreso_inventario: dict | None = None
+    salida_inventario: dict | None = None
+    revision_cierre: int = 0
+
     def __post_init__(self) -> None:
         if self.cantidad <= 0:
             raise DomainError("La cantidad debe ser mayor que cero", 422)
@@ -53,17 +59,11 @@ class Fabricacion:
         self.started_at = datetime.now(UTC)
         self.estado = EstadoFabricacion.EN_PROCESO
 
-    def cerrar(self) -> None:
+    def cerrar(self, fecha: date, referencia: str) -> None:
         if self.estado != EstadoFabricacion.EN_PROCESO:
-            raise DomainError("Solo se pueden cerrar órdenes En Proceso")
-        self.sync_attempts += 1
-
-    def marcar_cerrada(self) -> None:
+            raise DomainError("No es posible cerrar la orden en su estado actual", 409)
         self.estado = EstadoFabricacion.CERRADA
-        self.sincronizacion = EstadoSincronizacion.SINCRONIZADO
         self.closed_at = datetime.now(UTC)
-
-    def marcar_no_sincronizada(self) -> None:
-        # Archetype Convention Addition: la orden permanece En Proceso hasta confirmar
-        # el descuento remoto; el estado de sincronización registra el fallo por separado.
+        self.fecha_cierre = fecha
+        self.referencia_fabricacion = referencia
         self.sincronizacion = EstadoSincronizacion.NO_SINCRONIZADO

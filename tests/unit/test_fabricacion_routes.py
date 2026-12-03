@@ -139,9 +139,8 @@ def test_registrar_assigns_order_to_authenticated_manufacturer(api_client):
     assert service.registrar.await_args.kwargs["fabricante_id"] == "fab-1"
 
 
-def test_gerente_cannot_assign_unverified_manufacturer_when_registering(api_client):
+def test_gerente_no_puede_registrar_orden(api_client):
     client, service = api_client
-    service.registrar.return_value = make_fabricacion()
 
     response = client.post(
         "/fabricaciones",
@@ -153,11 +152,9 @@ def test_gerente_cannot_assign_unverified_manufacturer_when_registering(api_clie
         },
     )
 
-    assert response.status_code == 201
-    assert service.registrar.await_args.args[0].model_dump().get(
-        "fabricante_id"
-    ) is None
-    assert service.registrar.await_args.kwargs["fabricante_id"] is None
+    assert response.status_code == 403
+    assert response.json() == {"detail": "No tiene autorización para realizar esta operación"}
+    service.registrar.assert_not_awaited()
 
 
 def test_manufacturer_without_subject_cannot_register_order(api_client):
@@ -671,17 +668,23 @@ def test_cerrar_returns_closed_fabricacion(api_client):
         sincronizacion=EstadoSincronizacion.SINCRONIZADO,
         formula_snapshot={"version": "2", "items": [{"codigo": "ACERO"}]},
     )
+    app.dependency_overrides[current_user] = lambda: {"role": "FABRICANTE"}
     service.cerrar.return_value = entity
 
     response = client.post(f"/fabricaciones/{entity.id}/cierre")
 
     assert response.status_code == 200
-    assert response.json() == fabricacion_json(entity)
-    service.cerrar.assert_awaited_once_with(entity.id)
+    assert response.json() == {
+        **fabricacion_json(entity),
+        "mensaje": "Orden cerrada correctamente: inventario de producto terminado actualizado y materiales descontados",
+    }
+    service.cerrar.assert_awaited_once()
+    assert service.cerrar.await_args.args[0] == entity.id
 
 
 def test_cerrar_returns_service_conflict(api_client):
     client, service = api_client
+    app.dependency_overrides[current_user] = lambda: {"role": "FABRICANTE"}
     entity_id = ID_ORDEN
     service.cerrar.side_effect = DomainError("Solo se pueden cerrar órdenes En Proceso", 409)
 
@@ -703,7 +706,9 @@ def test_sincronizar_returns_synchronized_fabricacion(api_client):
     response = client.post(f"/fabricaciones/{entity.id}/sincronizacion")
 
     assert response.status_code == 200
-    assert response.json() == fabricacion_json(entity)
+    assert response.json() == {
+        **fabricacion_json(entity), "mensaje": "Orden sincronizada con Inventario",
+    }
     service.sincronizar.assert_awaited_once_with(entity.id)
 
 
@@ -783,7 +788,7 @@ def test_endpoints_reject_invalid_fabricacion_id(api_client):
 
 def test_endpoint_enforces_role_permissions(api_client):
     client, service = api_client
-    app.dependency_overrides[current_user] = lambda: {"role": "FABRICANTE"}
+    app.dependency_overrides[current_user] = lambda: {"role": "VENTAS"}
 
     response = client.post(f"/fabricaciones/{ID_ORDEN}/sincronizacion")
 
