@@ -12,20 +12,26 @@ from app.domain.enums.estados import (
 
 
 class FabricacionCreate(BaseModel):
-    """Entrada de POST /fabricaciones (HU_CSFAB_01).
-
-    Los campos son permisivos a propósito: las reglas de negocio y sus mensajes
-    exactos (422/409) se validan en `app.domain.validators`, no en Pydantic.
-    """
+    """La validación de registro y sus mensajes pertenecen al dominio."""
 
     model_config = ConfigDict(populate_by_name=True)
 
-    tipo_producto: Any = Field(default=None, alias="tipoProducto")
-    referencia_material: Any = Field(default=None, alias="referenciaProducto")
-    cantidad: Any = None
-    especificaciones: Any = None
-    insumos_terceros: Any = Field(default=None, alias="insumosTerceros")
-    observaciones: Any = None
+    tipo_producto: Any = Field(
+        default=None, alias="tipoProducto", json_schema_extra={"examples": ["Cadena"]}
+    )
+    referencia_material: Any = Field(
+        default=None, alias="referenciaProducto", json_schema_extra={"examples": ["CAD-3/8-050"]}
+    )
+    cantidad: Any = Field(default=None, json_schema_extra={"examples": [20]})
+    especificaciones: Any = Field(
+        default=None, json_schema_extra={"examples": [{"paso": "3/8", "calibre": "0.050"}]}
+    )
+    insumos_terceros: Any = Field(
+        default=None,
+        alias="insumosTerceros",
+        json_schema_extra={"examples": [[{"tipo": "Motosierra", "cantidad": 20}]]},
+    )
+    observaciones: Any = Field(default=None, json_schema_extra={"examples": ["texto"]})
 
 
 class FabricacionRegistrada(BaseModel):
@@ -88,6 +94,15 @@ class FabricacionRead(BaseModel):
     sync_attempts: int
     especificaciones: dict[str, Any]
     insumos_terceros: list[dict[str, Any]]
+
+
+class FabricacionCierre(BaseModel):
+    cantidad_producida: Any = Field(default=None, alias="cantidadProducida")
+    fecha_cierre: Any = Field(default=None, alias="fechaCierre")
+
+
+class CierreResult(FabricacionRead):
+    mensaje: str
 
 
 class InicioResult(FabricacionRead):

@@ -1,6 +1,7 @@
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
+from app.core.exceptions import DomainError
 from app.domain.entities.fabricacion import Fabricacion
 from app.infrastructure.database.models import FabricacionModel, SecuenciaOrdenModel
 
@@ -48,6 +49,33 @@ class FabricacionRepository:
         self.db.refresh(model)
         return self.to_entity(model)
 
+    def save_cierre(self, entity: Fabricacion) -> None:
+        revision = entity.revision_cierre
+        stmt = (
+            update(FabricacionModel)
+            .where(
+                FabricacionModel.id == entity.id,
+                FabricacionModel.revision_cierre == revision,
+            )
+            .values(
+                estado=entity.estado,
+                sincronizacion=entity.sincronizacion,
+                closed_at=entity.closed_at,
+                fecha_cierre=entity.fecha_cierre,
+                referencia_fabricacion=entity.referencia_fabricacion,
+                ingreso_inventario=entity.ingreso_inventario,
+                salida_inventario=entity.salida_inventario,
+                sync_attempts=entity.sync_attempts,
+                revision_cierre=revision + 1,
+            )
+            .returning(FabricacionModel.id)
+        )
+        if self.db.execute(stmt).scalar_one_or_none() is None:
+            self.db.rollback()
+            raise DomainError("El cierre fue actualizado por otra solicitud", 409)
+        self.db.commit()
+        entity.revision_cierre += 1
+
     def get(self, fabricacion_id: str) -> Fabricacion | None:
         model = self.db.get(FabricacionModel, fabricacion_id)
         return self.to_entity(model) if model else None
@@ -80,4 +108,9 @@ class FabricacionRepository:
         entity.started_at = model.started_at
         entity.closed_at = model.closed_at
         entity.sync_attempts = model.sync_attempts
+        entity.fecha_cierre = model.fecha_cierre
+        entity.referencia_fabricacion = model.referencia_fabricacion
+        entity.ingreso_inventario = model.ingreso_inventario
+        entity.salida_inventario = model.salida_inventario
+        entity.revision_cierre = model.revision_cierre
         return entity

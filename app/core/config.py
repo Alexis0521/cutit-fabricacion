@@ -1,4 +1,4 @@
-from pydantic import SecretStr
+from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -9,7 +9,13 @@ class Settings(BaseSettings):
     jwt_secret: str
     jwt_algorithm: str = "HS256"
     materiales_base_url: str
+    materiales_api_key: SecretStr = SecretStr("")
+    materiales_nombre_formula_es_referencia: bool = False
+    materiales_formula_por_referencia: dict[str, str] = Field(default_factory=dict)
     inventario_base_url: str
+    inventario_api_key: SecretStr = SecretStr("")
+    inventario_producto_por_referencia: dict[str, str] = Field(default_factory=dict)
+    inventario_tercero_por_tipo: dict[str, str] = Field(default_factory=dict)
     notificaciones_base_url: str
     external_timeout_seconds: float = 5
     external_mode: str = "mock"

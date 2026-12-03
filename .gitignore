@@ -43,3 +43,4 @@ Desktop.ini
 
 # Reporte de cobertura generado por Pytest
 coverage.xml
+test.db
