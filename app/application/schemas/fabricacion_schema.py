@@ -1,4 +1,5 @@
 from datetime import UTC, date, datetime, time, timedelta, timezone
+from decimal import Decimal
 from typing import Any
 from uuid import UUID
 
@@ -187,6 +188,31 @@ class FabricacionesListado(BaseModel):
     pagina: int
     tamano: int
     total: int
+
+
+class MaterialDetalle(BaseModel):
+    codigoMaterial: str
+    descripcion: str | None = None
+    cantidad: Decimal
+    unidadMedida: str | None = None
+
+
+class MovimientosDetalle(BaseModel):
+    modo: str | None
+    estadoIngreso: str | None
+    estadoSalida: str | None
+    lineasPendientes: list[MaterialDetalle]
+    lineasInciertas: list[MaterialDetalle]
+    lineasSinEvidencia: list[MaterialDetalle]
+    lineasRechazadas: list[str]
+
+
+class FabricacionDetalle(FabricacionRead, OrdenListado):
+    insumosTerceros: list[dict[str, Any]]
+    sincronizacionInventario: EstadoSincronizacion
+    materialesPrevistos: list[MaterialDetalle]
+    materialesConsumidos: list[MaterialDetalle]
+    movimientosInventario: MovimientosDetalle
 
 
 class FabricacionCierre(BaseModel):

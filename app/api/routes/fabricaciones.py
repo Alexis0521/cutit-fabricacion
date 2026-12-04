@@ -1,3 +1,4 @@
+import re
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Query
@@ -9,6 +10,7 @@ from app.application.schemas.fabricacion_schema import (
     ConsultaFabricaciones,
     FabricacionCierre,
     FabricacionCreate,
+    FabricacionDetalle,
     FabricacionesListado,
     FabricacionRead,
     FabricacionRegistrada,
@@ -23,21 +25,16 @@ from app.application.services.fabricacion_service import FabricacionService
 from app.core.config import settings
 from app.core.exceptions import DomainError
 from app.core.security import require_roles
-from app.domain.entities.fabricacion import Fabricacion
 from app.domain.enums.estados import EstadoSincronizacion
 
 router = APIRouter(prefix="/fabricaciones", tags=["Fabricaciones"])
 
-OrdenId = Annotated[
-    str,
-    Path(
-        pattern=(
-            r"^(?:ORD-\d{6,}|[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-"
-            r"[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$"
-        ),
-        description="Ej.: ORD-000123",
-    ),
-]
+PATRON_ORDEN_ID = (
+    r"^(?:ORD-\d{6,}|[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-"
+    r"[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$"
+)
+OrdenId = Annotated[str, Path(pattern=PATRON_ORDEN_ID, description="Ej.: ORD-000123")]
+
 
 # Para cierre/sincronización un id que no existe (aunque no tenga el formato ORD-nnnnnn)
 # debe responder 404 "No se encontró la orden", no un 422 de formato.
@@ -263,7 +260,18 @@ async def listar(
         raise DomainError(MSG_ERROR_INESPERADO, 500) from exc
 
 
-@router.get("/{fabricacion_id}", response_model=FabricacionRead)
-async def detalle(fabricacion_id: OrdenId, service: FabricacionService = Depends(get_fabricacion_service),
-                  _: dict = Depends(require_roles("FABRICANTE", "GERENTE_FABRICACION", "ENCARGADO_ENSAMBLAJE"))) -> Fabricacion:
-    return service.obtener(fabricacion_id)
+@router.get("/{fabricacion_id}", response_model=FabricacionDetalle)
+async def detalle(
+    fabricacion_id: str,
+    tipo_insumo: Annotated[str | None, Query(alias="tipoInsumo")] = None,
+    service: FabricacionService = Depends(get_fabricacion_service),
+    _: dict = Depends(require_roles("FABRICANTE", "GERENTE_FABRICACION", "ENCARGADO_ENSAMBLAJE")),
+) -> FabricacionDetalle:
+    if not re.fullmatch(PATRON_ORDEN_ID, fabricacion_id):
+        raise DomainError("El identificador de la orden no tiene un formato válido", 422)
+    try:
+        return service.detalle(fabricacion_id, tipo_insumo)
+    except DomainError:
+        raise
+    except Exception as exc:
+        raise DomainError(MSG_ERROR_INESPERADO, 500) from exc

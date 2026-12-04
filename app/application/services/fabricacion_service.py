@@ -11,8 +11,12 @@ from sqlalchemy.orm import Session
 from app.application.schemas.fabricacion_schema import (
     FabricacionCierre,
     FabricacionCreate,
+    FabricacionDetalle,
     FabricacionesListado,
+    FabricacionRead,
     FabricacionUpdate,
+    MaterialDetalle,
+    MovimientosDetalle,
     OrdenListado,
 )
 from app.core.config import settings
@@ -23,6 +27,7 @@ from app.domain.validators import (
     MSG_ESTADO_MODIFICACION,
     MSG_ORDEN_NO_ENCONTRADA,
     MSG_REFERENCIA_INVALIDA,
+    TIPOS_INSUMOS_TERCEROS,
     DatosOrden,
     FiltrosOrdenes,
     validar_datos_cierre,
@@ -739,6 +744,102 @@ class FabricacionService:
 
     def obtener(self, fabricacion_id: str) -> Fabricacion:
         return self._get(fabricacion_id)
+
+    def detalle(self, fabricacion_id: str, tipo_insumo: str | None = None) -> FabricacionDetalle:
+        if tipo_insumo and tipo_insumo not in TIPOS_INSUMOS_TERCEROS:
+            raise DomainError("El tipo de insumo no es válido", 422)
+        entity = self._get_orden(fabricacion_id)
+        previstos = self._materiales_previstos(entity)
+        ficha: dict[str, tuple[str | None, str | None]] = {}
+        for material in previstos:
+            datos = (material.descripcion, material.unidadMedida)
+            if ficha.setdefault(material.codigoMaterial, datos) != datos:
+                ficha[material.codigoMaterial] = (None, None)
+
+        ingreso = entity.ingreso_inventario or {}
+        salida = entity.salida_inventario or {}
+        estado_salida = salida.get("estado")
+        lineas = salida.get("lineas")
+        lineas = lineas if isinstance(lineas, list) else []
+
+        # Al reclamar un lote se guardan todas las lineas restantes. Solo se envia el primer lote.
+        inciertas = lineas[:MAX_LINEAS_SALIDA] if estado_salida == "incierto" else []
+        pendientes = lineas[len(inciertas):] if estado_salida in ("pendiente", "incierto") else []
+        rechazadas = salida.get("lineasRechazadas")
+        insumos = [
+            insumo for insumo in entity.insumos_terceros
+            if not tipo_insumo or insumo.get("tipo") == tipo_insumo
+        ]
+        datos_orden = FabricacionRead.model_validate(entity).model_dump()
+        datos_orden["insumos_terceros"] = insumos
+        return FabricacionDetalle(
+            **datos_orden,
+            tipoProducto=entity.tipo_producto,
+            referenciaProducto=entity.referencia_material,
+            fechaRegistro=entity.created_at,
+            insumosTerceros=insumos,
+            sincronizacionInventario=entity.sincronizacion,
+            materialesPrevistos=previstos,
+            materialesConsumidos=self._lineas_detalle(salida.get("confirmadas"), ficha),
+            movimientosInventario=MovimientosDetalle(
+                modo=ingreso.get("modo"),
+                estadoIngreso=ingreso.get("estado") or (
+                    "confirmado" if entity.inventario_ingreso_confirmado else None
+                ),
+                estadoSalida=estado_salida,
+                lineasPendientes=self._lineas_detalle(pendientes, ficha),
+                lineasInciertas=self._lineas_detalle(inciertas, ficha),
+                lineasSinEvidencia=self._lineas_detalle(
+                    entity.inventario_salida_pendiente if not salida else None, ficha
+                ),
+                lineasRechazadas=(
+                    [mensaje for mensaje in rechazadas if isinstance(mensaje, str)]
+                    if isinstance(rechazadas, list) else []
+                ),
+            ),
+        )
+
+    def _materiales_previstos(self, entity: Fabricacion) -> list[MaterialDetalle]:
+        try:
+            insumos = self._insumos_formula(entity.formula_snapshot or {})
+        except DomainError:
+            # Los registros historicos pueden carecer de una formula utilizable.
+            return []
+        cantidad = entity.cantidad_producida if entity.cantidad_producida is not None else entity.cantidad
+        return [
+            MaterialDetalle(
+                codigoMaterial=insumo["codigoMaterial"],
+                descripcion=insumo["descripcion"],
+                cantidad=Decimal(str(insumo["cantidadPorUnidad"])) * cantidad,
+                unidadMedida=insumo["unidadMedida"],
+            )
+            for insumo in insumos
+        ]
+
+    @staticmethod
+    def _lineas_detalle(
+        lineas: object, ficha: dict[str, tuple[str | None, str | None]],
+    ) -> list[MaterialDetalle]:
+        if not isinstance(lineas, list):
+            return []
+        materiales = []
+        for linea in lineas:
+            if not isinstance(linea, dict):
+                continue
+            codigo = linea.get("codigo")
+            if not isinstance(codigo, str) or not codigo.strip():
+                continue
+            try:
+                cantidad = Decimal(str(linea.get("cantidad")))
+            except InvalidOperation:
+                continue
+            if not cantidad.is_finite() or cantidad <= 0:
+                continue
+            descripcion, unidad = ficha.get(codigo, (None, None))
+            materiales.append(MaterialDetalle(
+                codigoMaterial=codigo, descripcion=descripcion, cantidad=cantidad, unidadMedida=unidad,
+            ))
+        return materiales
 
     async def listar(self, pagina: int, filtros: FiltrosOrdenes) -> FabricacionesListado:
         tamano = 20

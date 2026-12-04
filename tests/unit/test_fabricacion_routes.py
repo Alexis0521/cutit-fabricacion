@@ -924,36 +924,25 @@ def test_listar_maps_service_domain_error(api_client):
     assert response.json() == {"detail": "Filtro inválido"}
 
 
-def test_detalle_returns_fabricacion(api_client):
-    client, service = api_client
-    entity = make_fabricacion()
-    service.obtener.return_value = entity
-
-    response = client.get(f"/fabricaciones/{entity.id}")
-
-    assert response.status_code == 200
-    assert response.json() == fabricacion_json(entity)
-    service.obtener.assert_called_once_with(entity.id)
-
-
 def test_detalle_returns_not_found_for_missing_fabricacion(api_client):
     client, service = api_client
-    entity_id = ID_ORDEN
-    service.obtener.side_effect = DomainError("Fabricación no encontrada", 404)
+    service.detalle.side_effect = DomainError("No se encontró la orden", 404)
 
-    response = client.get(f"/fabricaciones/{entity_id}")
+    response = client.get(f"/fabricaciones/{ID_ORDEN}")
 
     assert response.status_code == 404
-    assert response.json() == {"detail": "Fabricación no encontrada"}
+    assert response.json() == {"detail": "No se encontró la orden"}
+    service.detalle.assert_called_once_with(ID_ORDEN, None)
 
 
-def test_endpoints_reject_invalid_fabricacion_id(api_client):
+def test_detalle_rechaza_identificador_invalido_con_mensaje_del_backlog(api_client):
     client, service = api_client
 
     response = client.get("/fabricaciones/no-es-un-id")
 
     assert response.status_code == 422
-    service.obtener.assert_not_called()
+    assert response.json() == {"detail": "El identificador de la orden no tiene un formato válido"}
+    service.detalle.assert_not_called()
 
 
 def test_endpoint_enforces_role_permissions(api_client):

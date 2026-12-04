@@ -99,10 +99,14 @@ El claim `sub` identifica al usuario. Al registrar una orden, un `FABRICANTE` qu
 - `POST /fabricaciones/{id}/cierre`
 - `POST /fabricaciones/{id}/sincronizacion`
 - `GET /fabricaciones?pagina=1&estado=&tipoProducto=&referenciaProducto=&fechaDesde=&fechaHasta=&modo=urgencia`
-- `GET /fabricaciones/{id}`
+- `GET /fabricaciones/{id}?tipoInsumo=`
 - `POST /fabricaciones/desde-notificacion` (requiere JWT con rol `GERENTE_FABRICACION`; cuerpo `{"notificacionId":"<uuid>"}`)
 - `POST /notificaciones/callbacks` (recibe webhook firmado de Notificaciones)
 - `GET /health`
+
+El detalle conserva los campos anteriores y añade los nombres del backlog. `tipoInsumo` acepta `Motosierra` o `Kit complementario` y filtra solo los terceros declarados. `materialesPrevistos` se calcula con la fórmula guardada y la cantidad de la orden, si existe una captura completa. `materialesConsumidos` contiene solo las líneas de salida confirmadas que quedaron guardadas. Las cantidades se devuelven como cadenas decimales. La descripción y la unidad pueden ser nulas si la fórmula no permite identificarlas.
+
+`movimientosInventario` muestra el modo guardado y el estado de ingreso y salida. En una salida incierta, el lote reclamado se distingue de las líneas aún pendientes. En cierres históricos sin registro detallado, las líneas antiguas se muestran en `lineasSinEvidencia`; un estado global Sincronizado no permite deducir qué insumos salieron. El detalle no consulta sistemas externos.
 
 La modificación de órdenes acepta cantidad, especificaciones técnicas, insumos de terceros y observaciones. Las órdenes validadas regresan a Registrada si cambian datos que requieren revalidación; cambiar solo observaciones conserva el estado.
 
