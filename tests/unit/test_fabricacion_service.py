@@ -1236,6 +1236,7 @@ FORMULA_CIERRE = {
 
 @pytest.mark.anyio
 async def test_cierre_parcial_reintenta_solo_la_linea_rechazada(make_service, monkeypatch):
+    monkeypatch.setattr(service_module, "_hoy_inventario", lambda: date(2026, 1, 2))
     monkeypatch.setattr(settings, "external_mode", "http")
     monkeypatch.setattr(settings, "inventario_producto_por_referencia", {"MAT-1": "PT-00001"})
     monkeypatch.setattr(settings, "inventario_tercero_por_tipo", {"Motosierra": "AT-00001"})
@@ -1326,6 +1327,7 @@ async def test_cierre_rechaza_datos_invalidos(make_service, cantidad, fecha):
 
 @pytest.mark.anyio
 async def test_cierre_sin_mapeo_tercero_es_irreversible_y_queda_pendiente(make_service, monkeypatch):
+    monkeypatch.setattr(service_module, "_hoy_inventario", lambda: date(2026, 1, 2))
     monkeypatch.setattr(settings, "external_mode", "http")
     monkeypatch.setattr(settings, "inventario_tercero_por_tipo", {})
     entity = make_fabricacion(
@@ -1544,3 +1546,39 @@ async def test_validar_e_iniciar_registran_modo_verificado(make_service, monkeyp
     iniciada = await service.iniciar(orden.id, {"role": "GERENTE_FABRICACION"})
     assert iniciada.modo_produccion == modo
     assert iniciada.estado == EstadoFabricacion.EN_PROCESO
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(("unidad", "version", "estado_http"), [
+    *((unidad, 0, 200) for unidad in ("und", "g", "kg", "mL", "L", "m")),
+    ("m3", 1, 409), ("ml", 1, 409), ("g", "1", 409), ("g", True, 409), ("g", 1.5, 409),
+])
+async def test_formula_http_usa_unidades_exactas_y_version_entera(
+    make_service, monkeypatch, unidad, version, estado_http,
+):
+    monkeypatch.setattr(settings, "external_mode", "http")
+    orden = make_fabricacion(estado=EstadoFabricacion.VALIDADA)
+    orden.referencia_material = "CAD-001"
+    orden.modo_produccion = "http"
+    monkeypatch.setattr(settings, "materiales_formula_por_referencia", {"CAD-001": "form-001"})
+    service, repo, materiales, _ = make_service(orden)
+    materiales.buscar_formulas.return_value = []
+    materiales.obtener_formula.return_value = {
+        "formulaId": "form-001", "nombre": "Fórmula", "version": version,
+        "estado": "APROBADA",
+        "componentes": [{"sku": "MP-00001", "nombre": "Acero", "cantidad": 1, "unidadMedida": unidad}],
+    }
+    if estado_http == 409:
+        with pytest.raises(DomainError) as error:
+            await service.formula(orden.id)
+        assert error.value.status_code == 409
+        repo.save.assert_not_called()
+    else:
+        orden.formula_snapshot = {
+            "formulaId": "form-001", "version": version,
+            "items": [{"codigo": "MP-00001", "descripcion": "Acero", "cantidad": 1, "unidad": unidad}],
+        }
+        assert (await service.formula(orden.id))["insumos"][0]["unidadMedida"] == unidad
+        iniciada = await service.iniciar(orden.id, {"role": "GERENTE_FABRICACION"})
+        assert iniciada.formula_version == str(version)
+        assert iniciada.estado == EstadoFabricacion.EN_PROCESO

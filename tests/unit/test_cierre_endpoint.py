@@ -116,8 +116,8 @@ class InventarioSimulado:
             else:
                 rechazadas.append(f"Línea {indice}: existencias insuficientes")
         if len(rechazadas) == len(cuerpo["lineas"]):
-            return httpx.Response(422, json={
-                "codigo": 422, "mensaje": "Todas rechazadas", "lineasRechazadas": rechazadas,
+            return httpx.Response(400, json={
+                "codigo": 400, "mensaje": "Todas rechazadas", "lineasRechazadas": rechazadas,
             })
         return httpx.Response(201, json={"mensaje": "Salida registrada", "lineasRechazadas": rechazadas})
 
@@ -151,6 +151,7 @@ def entorno(monkeypatch):
 
     monkeypatch.setattr(service_module, "FabricacionRepository", lambda _: repo)
     monkeypatch.setattr(service_module, "_hoy", lambda: HOY)
+    monkeypatch.setattr(service_module, "_hoy_inventario", lambda: HOY)
     monkeypatch.setattr(settings, "external_mode", "http")
     monkeypatch.setattr(settings, "inventario_api_key", SecretStr("clave-de-prueba"))
     monkeypatch.setattr(settings, "inventario_producto_por_referencia", {})
@@ -876,3 +877,70 @@ def test_http_bloquea_reintento_sin_evidencia_de_produccion_http(entorno, modo):
     assert "conciliaci" in respuesta.json()["motivo"]
     assert repo.get(ID_ORDEN).sync_attempts == 1
     assert not inventario.peticiones
+
+
+@pytest.mark.parametrize("antiguedad", [30, 31, -1])
+def test_ventana_de_ingreso_se_evalua_en_bogota_sin_impedir_cierre_local(entorno, antiguedad, monkeypatch):
+    cliente, repo, inventario = entorno
+    sembrar(repo)
+    fecha = HOY - timedelta(days=antiguedad)
+    monkeypatch.setattr(service_module, "_hoy", lambda: max(fecha, HOY))
+    respuesta = cerrar(cliente, {**CIERRE_OK, "fechaCierre": fecha.isoformat()})
+    assert respuesta.status_code == 200
+    guardada = repo.ordenes[ID_ORDEN]
+    assert guardada.estado == EstadoFabricacion.CERRADA
+    assert guardada.fecha_cierre == fecha
+    if antiguedad == 30:
+        assert guardada.sincronizacion == EstadoSincronizacion.SINCRONIZADO
+        assert inventario.cuerpo(INGRESO)["fecha"] == fecha.strftime("%d/%m/%Y")
+    else:
+        assert guardada.sincronizacion == EstadoSincronizacion.NO_SINCRONIZADO
+        assert "ventana" in guardada.ingreso_inventario["preparacion"]["motivo"]
+        assert not inventario.peticiones
+
+
+def test_reintento_de_salida_con_ingreso_confirmado_respeta_fecha_original(entorno, monkeypatch):
+    cliente, repo, inventario = entorno
+    sembrar(repo)
+    inventario.existencias["MP-00002"] = 0
+    assert cerrar(cliente).json()["sincronizacion"] == "No Sincronizado"
+    monkeypatch.setattr(service_module, "_hoy_inventario", lambda: HOY + timedelta(days=31))
+    inventario.existencias["MP-00002"] = 100
+    assert sincronizar(cliente).status_code == 200
+    assert len(inventario.a(INGRESO)) == 1
+    assert inventario.cuerpo(SALIDA, 1)["fecha"] == HOY.strftime("%d/%m/%Y")
+
+
+@pytest.mark.parametrize("fase", ["consulta", "ingreso", "salida"])
+def test_429_preserva_retry_after_y_no_dispara_reintentos_de_escritura(entorno, fase):
+    cliente, repo, inventario = entorno
+    sembrar(repo)
+
+    def limitar(request):
+        if (
+            (fase == "consulta" and request.method == "GET")
+            or (fase == "ingreso" and request.url.path == INGRESO)
+            or (fase == "salida" and request.url.path == SALIDA)
+        ):
+            return httpx.Response(429, headers={"Retry-After": "30"})
+        return None
+
+    inventario.fallo = limitar
+    assert cerrar(cliente).json()["sincronizacion"] == "No Sincronizado"
+    orden = repo.ordenes[ID_ORDEN]
+    if fase == "consulta":
+        evidencia = orden.ingreso_inventario["preparacion"]
+    else:
+        movimiento = orden.ingreso_inventario if fase == "ingreso" else orden.salida_inventario
+        assert movimiento["estado"] == "incierto"
+        evidencia = movimiento["intentos"][-1]
+    assert evidencia["codigoHttp"] == 429
+    assert evidencia["retryAfter"] == "30"
+    inventario.recuperarse()
+    peticiones_antes = len(inventario.peticiones)
+    reintento = sincronizar(cliente)
+    if fase == "consulta":
+        assert reintento.status_code == 200
+    else:
+        assert reintento.status_code == 503
+        assert len(inventario.peticiones) == peticiones_antes

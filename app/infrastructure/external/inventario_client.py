@@ -10,6 +10,7 @@ from app.core.config import settings
 MATERIA_PRIMA = "MATERIA_PRIMA"
 TERCERO = "ARTICULO_TERCEROS"
 PRODUCTO_TERMINADO = "PRODUCTO_TERMINADO"
+UNIDADES_MATERIA_PRIMA = frozenset({"und", "g", "kg", "mL", "L", "m"})
 
 
 class InventarioClient:
@@ -25,8 +26,10 @@ class InventarioClient:
         tipo = articulo.get("tipo")
         unidad = articulo.get("unidadMedida")
         if tipo not in (MATERIA_PRIMA, TERCERO, PRODUCTO_TERMINADO) or (
-            tipo == MATERIA_PRIMA and (not isinstance(unidad, str) or not unidad.strip())
-        ):
+            tipo == MATERIA_PRIMA and (
+                not isinstance(unidad, str) or unidad not in UNIDADES_MATERIA_PRIMA
+            )
+        ) or (tipo != MATERIA_PRIMA and unidad is not None):
             raise ValueError("Tipo o unidad de Inventario inválidos")
         try:
             existencias = Decimal(str(articulo.get("existencias")))

@@ -46,6 +46,7 @@ from app.infrastructure.external.inventario_client import (
     MATERIA_PRIMA,
     PRODUCTO_TERMINADO,
     TERCERO,
+    UNIDADES_MATERIA_PRIMA,
     InventarioClient,
 )
 from app.infrastructure.external.materiales_client import MaterialesClient
@@ -53,6 +54,8 @@ from app.infrastructure.external.notificaciones_client import NotificacionesClie
 from app.infrastructure.repositories.fabricacion_repository import FabricacionRepository
 
 MAX_LINEAS_SALIDA = 50
+MAX_ANTIGUEDAD_INGRESO_DIAS = 30
+ZONA_BOGOTA = timezone(timedelta(hours=-5))
 MSG_MODO_PRODUCCION = "El modo de producción de la orden requiere conciliación con Inventario"
 MSG_FORMULA_REVALIDAR = "La fórmula requiere volver a validar la orden"
 MSG_INVENTARIO_NO_DISPONIBLE = "El módulo de Inventario no está disponible por el momento"
@@ -64,6 +67,10 @@ MSG_NOTIFICACIONES_NO_DISPONIBLE = (
 MSG_DATOS_NOTIFICACION_INVALIDOS = (
     "No fue posible obtener los datos de la orden desde la notificación"
 )
+
+
+def _hoy_inventario() -> date:
+    return datetime.now(ZONA_BOGOTA).date()
 
 
 def _hoy() -> date:
@@ -536,7 +543,6 @@ class FabricacionService:
         if (
             estado not in tuple(EstadoFormula)
             or type(version) is not int
-            or version < 1
         ):
             raise DomainError("La fórmula está incompleta", 409)
 
@@ -545,13 +551,14 @@ class FabricacionService:
             raise DomainError("La fórmula está incompleta", 409)
         items = []
         for componente in componentes:
-            if not isinstance(componente, dict):
+            unidad = componente.get("unidadMedida") if isinstance(componente, dict) else None
+            if not isinstance(unidad, str) or unidad not in UNIDADES_MATERIA_PRIMA:
                 raise DomainError("La fórmula está incompleta", 409)
             items.append({
                 "codigo": componente.get("sku"),
                 "descripcion": componente.get("nombre"),
                 "cantidad": componente.get("cantidad"),
-                "unidad": componente.get("unidadMedida"),
+                "unidad": unidad,
             })
         return {**formula, "items": items}
 
@@ -693,6 +700,10 @@ class FabricacionService:
         evidencia: dict[str, str | int] = {"error": type(exc).__name__}
         if isinstance(exc, httpx.HTTPStatusError):
             evidencia["codigoHttp"] = exc.response.status_code
+            if exc.response.status_code == 429:
+                espera = exc.response.headers.get("Retry-After", "").strip()
+                if re.fullmatch(r"[0-9]+", espera):
+                    evidencia["retryAfter"] = espera
         return evidencia
 
     async def _sincronizar_movimientos(self, entity: Fabricacion) -> None:
@@ -705,6 +716,15 @@ class FabricacionService:
 
         # El CAS confirma el cierre y termina la transacción antes de consultar Inventario.
         self.repo.save_cierre(entity)
+        if settings.external_mode == "http" and ingreso["estado"] != "confirmado":
+            antiguedad = (_hoy_inventario() - fecha).days
+            if not 0 <= antiguedad <= MAX_ANTIGUEDAD_INGRESO_DIAS:
+                entity.ingreso_inventario = {
+                    **ingreso,
+                    "preparacion": {"motivo": "La fecha queda fuera de la ventana de ingreso de Inventario"},
+                }
+                self.repo.save_cierre(entity)
+                return
         if "codigo" not in ingreso:
             try:
                 codigo, lineas = await self._preparar_movimientos(entity, cantidad)

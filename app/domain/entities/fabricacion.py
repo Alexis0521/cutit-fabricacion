@@ -82,9 +82,9 @@ class Fabricacion:
     def asegurar_formula_iniciable(formula: dict) -> None:
         if formula == {}:
             raise DomainError("No existe una fórmula para esa referencia", 404)
+        version = formula.get("version") if isinstance(formula, dict) else None
         if (
-            not isinstance(formula, dict)
-            or not formula.get("version")
+            not (type(version) is int or (isinstance(version, str) and version.strip()))
             or formula.get("estado") not in tuple(EstadoFormula)
         ):
             raise DomainError("La fórmula está incompleta", 409)

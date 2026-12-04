@@ -65,6 +65,7 @@ async def test_materiales_consulta_material_y_formula_en_rutas_separadas(
     assert material["materialId"] == "MAT-1"
     assert all(request.headers["X-API-Key"] == "materiales-key" for request in requests)
     assert formula["estado"] == "APROBADA"
+    assert type(formula["version"]) is int
     assert [request.url.path for request in requests] == [
         "/materiales/MAT-1",
         "/formulas/FORM-1",
@@ -95,6 +96,8 @@ async def test_materiales_busca_formulas_en_todas_las_paginas(install_http_handl
             200,
             json={
                 "pagina": pagina,
+                "tamanoPagina": 10,
+                "totalRegistros": 11,
                 "totalPaginas": 2,
                 "formulas": [{"formulaId": f"form-{pagina:03d}"}],
             },
@@ -117,7 +120,11 @@ def inventario_http(install_http_handler, monkeypatch):
 @pytest.mark.anyio
 @pytest.mark.parametrize(
     ("codigo", "tipo", "unidad"),
-    [("MP-00001", "MATERIA_PRIMA", "g"), ("AT-00001", "ARTICULO_TERCEROS", None)],
+    [
+        *(("MP-00001", "MATERIA_PRIMA", unidad) for unidad in ("und", "g", "kg", "mL", "L", "m")),
+        ("AT-00001", "ARTICULO_TERCEROS", None),
+        ("PT-00001", "PRODUCTO_TERMINADO", None),
+    ],
 )
 async def test_inventario_consulta_ficha_por_codigo(inventario_http, codigo, tipo, unidad):
     def responder(request):
@@ -204,7 +211,9 @@ async def test_clientes_en_modo_mock(monkeypatch):
 @pytest.mark.anyio
 @pytest.mark.parametrize("cambios", [
     {"existencias": -1}, {"existencias": "NaN"}, {"existencias": True},
-    {"unidadMedida": None}, {"codigo": "MP-00002"}, {"tipo": "desconocido"},
+    {"unidadMedida": None}, {"unidadMedida": "ml"}, {"unidadMedida": "m3"},
+    {"tipo": "PRODUCTO_TERMINADO"}, {"tipo": "ARTICULO_TERCEROS"},
+    {"codigo": "MP-00002"}, {"tipo": "desconocido"},
 ])
 async def test_inventario_rechaza_ficha_invalida(inventario_http, cambios):
     inventario_http(lambda _: httpx.Response(200, json={
