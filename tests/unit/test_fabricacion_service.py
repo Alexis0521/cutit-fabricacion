@@ -1,3 +1,4 @@
+from contextlib import nullcontext
 from datetime import date
 from unittest.mock import AsyncMock, Mock
 
@@ -66,6 +67,7 @@ def make_service(monkeypatch: pytest.MonkeyPatch):
     def factory(fabricacion: Fabricacion | None = None):
         repository = Mock(spec=FabricacionRepository)
         repository.get.return_value = fabricacion
+        repository.bloquear_demanda.return_value = nullcontext()
         repository.save.side_effect = lambda entity: entity
 
         materiales = Mock(spec=MaterialesClient)

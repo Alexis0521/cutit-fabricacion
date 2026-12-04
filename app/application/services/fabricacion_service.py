@@ -53,6 +53,7 @@ from app.infrastructure.external.notificaciones_client import NotificacionesClie
 from app.infrastructure.repositories.fabricacion_repository import FabricacionRepository
 
 MAX_LINEAS_SALIDA = 50
+MSG_FORMULA_REVALIDAR = "La fórmula requiere volver a validar la orden"
 MSG_INVENTARIO_NO_DISPONIBLE = "El módulo de Inventario no está disponible por el momento"
 
 MSG_MATERIALES_NO_DISPONIBLE = "El módulo de Materiales no está disponible por el momento"
@@ -293,7 +294,8 @@ class FabricacionService:
             insumos_terceros=datos.insumos_terceros,
             fabricante_id=fabricante_id,
         )
-        return self.repo.save(entity)
+        with self.repo.bloquear_demanda(entity.referencia_material):
+            return self.repo.save(entity)
 
     async def _consultar_material(self, referencia: str) -> dict:
         try:
@@ -316,7 +318,7 @@ class FabricacionService:
         self, fabricacion_id: str
         ) -> tuple[Fabricacion, list[dict]]:
 
-        entity = self.repo.get(fabricacion_id)
+        entity = self._capturar_orden(fabricacion_id)
 
         if entity is None:
             raise DomainError("No se encontró la orden", 404)
@@ -344,10 +346,17 @@ class FabricacionService:
                 })
 
         if faltantes:
+            self.repo.verificar_revision(entity)
             return entity, faltantes
 
-        entity.validar(formula)
+        formula_actual = await self._consultar_formula(entity.referencia_material)
+        if (
+            formula_actual.get("estado") != formula.get("estado")
+            or self._huella_formula(formula_actual) != self._huella_formula(formula)
+        ):
+            raise DomainError(MSG_FORMULA_REVALIDAR, 409)
 
+        entity.validar(formula_actual)
         return self.repo.save(entity), []
 
     def _requerimientos_insumos(
@@ -404,12 +413,15 @@ class FabricacionService:
         fabricacion_id: str,
         data: FabricacionUpdate,
     ) -> Fabricacion:
-        entity = self._get_orden(fabricacion_id)
+        entity = self._capturar_orden(fabricacion_id)
+        if entity is None:
+            raise DomainError(MSG_ORDEN_NO_ENCONTRADA, 404)
 
         if entity.estado not in (EstadoFabricacion.REGISTRADA, EstadoFabricacion.VALIDADA):
             raise DomainError(MSG_ESTADO_MODIFICACION, 409)
 
         cambios = data.model_dump(exclude_unset=True)
+        cambia_cantidad = "cantidad" in cambios and cambios["cantidad"] != entity.cantidad
         requiere_revalidacion = any(
             campo in cambios
             and getattr(entity, campo) != cambios[campo]
@@ -430,12 +442,17 @@ class FabricacionService:
         ):
             entity.invalidar_validacion()
 
+        if cambia_cantidad:
+            with self.repo.bloquear_demanda(entity.referencia_material):
+                return self.repo.save(entity)
         return self.repo.save(entity)
 
     async def iniciar(
         self, fabricacion_id: str, usuario: dict[str, object]
     ) -> Fabricacion:
-        entity = self._get(fabricacion_id)
+        entity = self._capturar_orden(fabricacion_id)
+        if entity is None:
+            raise DomainError("Fabricación no encontrada", 404)
 
         rol = usuario.get("role")
         if rol != "GERENTE_FABRICACION" and (
@@ -460,7 +477,7 @@ class FabricacionService:
         if huella_validada != huella_actual:
             entity.invalidar_validacion()
             self.repo.save(entity)
-            raise DomainError("La fórmula requiere volver a validar la orden", 409)
+            raise DomainError(MSG_FORMULA_REVALIDAR, 409)
         entity.iniciar(formula)
         return self.repo.save(entity)
 
@@ -472,12 +489,21 @@ class FabricacionService:
         return formula.get("formulaId"), formula.get("version"), componentes
 
     async def formula(self, fabricacion_id: str) -> dict:
-        entity = self._get(fabricacion_id)
+        entity = self._capturar_orden(fabricacion_id)
+        if entity is None:
+            raise DomainError("Fabricación no encontrada", 404)
         formula = await self._consultar_formula(entity.referencia_material)
         return {
             "referenciaProducto": entity.referencia_material,
             "insumos": self._insumos_formula(formula),
         }
+
+    def _capturar_orden(self, fabricacion_id: str) -> Fabricacion | None:
+        # El repositorio materializa una entidad de dominio sin carga diferida.
+        try:
+            return self.repo.get(fabricacion_id)
+        finally:
+            self.repo.finalizar_lectura()
 
     async def _consultar_formula(self, referencia: str) -> dict:
         formula_id = referencia

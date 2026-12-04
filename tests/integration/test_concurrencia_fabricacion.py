@@ -14,7 +14,11 @@ import pytest
 from sqlalchemy import create_engine, text
 from sqlalchemy.orm import Session
 
-from app.application.schemas.fabricacion_schema import FabricacionCierre, FabricacionUpdate
+from app.application.schemas.fabricacion_schema import (
+    FabricacionCierre,
+    FabricacionCreate,
+    FabricacionUpdate,
+)
 from app.application.services.fabricacion_service import FabricacionService
 from app.core.config import settings
 from app.core.exceptions import DomainError
@@ -62,15 +66,17 @@ def sembrar(engine, estado):
         )).id
 
 
-@pytest.mark.parametrize("operacion", ["validacion", "inicio"])
-def test_editar_durante_consulta_externa_invalida_escritura_obsoleta(postgres, operacion):
-    estado = EstadoFabricacion.REGISTRADA if operacion == "validacion" else EstadoFabricacion.VALIDADA
+@pytest.mark.parametrize("operacion", ["validacion", "faltantes", "inicio"])
+@pytest.mark.parametrize("cambio", ["cantidad", "especificaciones", "estado", "formula"])
+def test_editar_durante_consulta_externa_invalida_escritura_obsoleta(postgres, operacion, cambio):
+    estado = EstadoFabricacion.VALIDADA if operacion == "inicio" else EstadoFabricacion.REGISTRADA
     orden_id = sembrar(postgres, estado)
 
     async def intercalar():
         consultando, continuar = asyncio.Event(), asyncio.Event()
 
         async def esperar(respuesta):
+            assert not db1.in_transaction()
             consultando.set()
             await asyncio.wait_for(continuar.wait(), timeout=5)
             return respuesta
@@ -78,10 +84,14 @@ def test_editar_durante_consulta_externa_invalida_escritura_obsoleta(postgres, o
         with Session(postgres) as db1, Session(postgres) as db2:
             primero = FabricacionService(db1)
             segundo = FabricacionService(db2)
-            primero.materiales.obtener_formula = AsyncMock(return_value=FORMULA)
-            if operacion == "validacion":
+            async def obtener_formula(_):
+                assert not db1.in_transaction()
+                return FORMULA
+
+            primero.materiales.obtener_formula = obtener_formula
+            if operacion != "inicio":
                 async def consultar_stock(_):
-                    return await esperar({"disponible": 100})
+                    return await esperar({"disponible": 0 if operacion == "faltantes" else 100})
                 primero.inventario.consultar_disponibilidad = consultar_stock
                 tarea = asyncio.create_task(primero.validar(orden_id))
             else:
@@ -91,20 +101,32 @@ def test_editar_durante_consulta_externa_invalida_escritura_obsoleta(postgres, o
                 tarea = asyncio.create_task(primero.iniciar(orden_id, GERENTE))
 
             await asyncio.wait_for(consultando.wait(), timeout=5)
-            modificado = segundo.modificar(orden_id, FabricacionUpdate(cantidad=7))
-            assert modificado.estado == EstadoFabricacion.REGISTRADA
-            continuar.set()
+            try:
+                if cambio == "cantidad":
+                    modificado = segundo.modificar(orden_id, FabricacionUpdate(cantidad=7))
+                elif cambio == "especificaciones":
+                    modificado = segundo.modificar(
+                        orden_id, FabricacionUpdate(especificaciones={"paso": "3/8"}),
+                    )
+                else:
+                    orden = segundo.repo.get(orden_id)
+                    if cambio == "estado":
+                        orden.estado = EstadoFabricacion.EN_PROCESO
+                    else:
+                        orden.formula_snapshot = {**FORMULA, "version": 3}
+                    modificado = segundo.repo.save(orden)
+            finally:
+                continuar.set()
             with pytest.raises(DomainError, match="actualizada por otra solicitud") as error:
                 await tarea
             assert error.value.status_code == 409
+            assert not db1.in_transaction()
+            return modificado
 
-    asyncio.run(intercalar())
+    modificado = asyncio.run(intercalar())
     with Session(postgres) as db:
         orden = FabricacionRepository(db).get(orden_id)
-        assert orden is not None
-        assert orden.cantidad == 7
-        assert orden.estado == EstadoFabricacion.REGISTRADA
-        assert orden.formula_snapshot is None
+        assert orden == modificado
         assert orden.started_at is None
 
 
@@ -274,3 +296,134 @@ def test_hu02_dos_reintentos_compiten_sin_duplicar_movimientos(postgres):
             segundo.inventario.descontar.assert_awaited_once()
 
     asyncio.run(intercalar())
+
+def test_hu03_libera_conexion_antes_de_consultar_formula(postgres):
+    orden_id = sembrar(postgres, EstadoFabricacion.REGISTRADA)
+    with Session(postgres) as db:
+        servicio = FabricacionService(db)
+
+        async def consultar(_):
+            assert not db.in_transaction()
+            assert postgres.pool.checkedout() == 0
+            return FORMULA
+
+        servicio.materiales.obtener_formula = consultar
+        resultado = asyncio.run(servicio.formula(orden_id))
+        assert resultado["referenciaProducto"] == "CAD-1"
+        assert len(resultado["insumos"]) == 1
+        assert not db.in_transaction()
+
+
+@pytest.mark.parametrize(("primera", "segunda", "cantidad", "rechaza_notificacion"), [
+    ("manual", "notificacion", 8, True),
+    ("modificacion", "notificacion", 8, True),
+    ("modificacion", "notificacion", 1, False),
+    ("notificacion", "manual", 8, False),
+    ("notificacion", "modificacion", 8, False),
+    ("manual", "modificacion", 8, False),
+    ("manual", "manual", 8, False),
+])
+def test_operaciones_comparten_bloqueo_de_demanda(
+    postgres, primera, segunda, cantidad, rechaza_notificacion,
+):
+    orden_id = sembrar(postgres, EstadoFabricacion.REGISTRADA)
+    if primera == "modificacion" and cantidad == 1:
+        with Session(postgres) as db:
+            FabricacionService(db).modificar(orden_id, FabricacionUpdate(cantidad=8))
+    guardando, liberar = Event(), Event()
+    titular = []
+
+    def operar(operacion, primero):
+        with Session(postgres) as db:
+            servicio = FabricacionService(db)
+            servicio._consultar_material = AsyncMock()
+            servicio._consultar_formula = AsyncMock(return_value=FORMULA)
+            servicio._obtener_datos_desde_notificacion = AsyncMock(
+                return_value=DatosOrden(TipoProducto.CADENA, "CAD-1", 8, {"paso": "3/8"}),
+            )
+            servicio._validar_material_y_formula_notificacion = AsyncMock()
+            if primero:
+                guardar = servicio.repo.save
+
+                def detener(orden):
+                    titular.append(db.scalar(text("SELECT pg_backend_pid()")))
+                    guardando.set()
+                    assert liberar.wait(timeout=10)
+                    return guardar(orden)
+
+                servicio.repo.save = detener
+
+            if operacion == "manual":
+                return asyncio.run(servicio.registrar(FabricacionCreate(
+                    tipoProducto="Cadena", referenciaProducto="CAD-1", cantidad=cantidad,
+                    especificaciones={"paso": "3/8"},
+                )))
+            if operacion == "notificacion":
+                return asyncio.run(servicio.registrar_desde_notificacion(UUID(int=53)))
+            return servicio.modificar(orden_id, FabricacionUpdate(cantidad=cantidad))
+
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        futuro_primero = workers.submit(operar, primera, True)
+        assert guardando.wait(timeout=5)
+        futuro_segundo = workers.submit(operar, segunda, False)
+        try:
+            with postgres.connect() as db:
+                limite = time.monotonic() + 5
+                while time.monotonic() < limite:
+                    espera = db.scalar(text("""
+                        SELECT EXISTS (
+                            SELECT 1 FROM pg_locks
+                            WHERE locktype = 'advisory' AND NOT granted
+                              AND :titular = ANY(pg_blocking_pids(pid))
+                        )
+                    """), {"titular": titular[0]})
+                    if espera:
+                        break
+                    time.sleep(0.02)
+                else:
+                    pytest.fail("La segunda operacion no espero el bloqueo de la referencia")
+        finally:
+            liberar.set()
+
+        resultado = futuro_primero.result(timeout=10)
+        if rechaza_notificacion:
+            with pytest.raises(DomainError, match="cubre la demanda") as error:
+                futuro_segundo.result(timeout=10)
+            assert error.value.status_code == 409
+            assert error.value.extra["ordenId"] == resultado.id
+        else:
+            assert futuro_segundo.result(timeout=10).id != resultado.id
+
+
+@pytest.mark.parametrize("cambio", [
+    {"version": 3},
+    {"estado": "BORRADOR"},
+    {"items": [{"codigo": "MP-00001", "descripcion": "Acero", "cantidad": 6, "unidad": "g"}]},
+])
+def test_hu04_no_valida_si_materiales_cambia_formula_durante_consulta_de_stock(postgres, cambio):
+    orden_id = sembrar(postgres, EstadoFabricacion.REGISTRADA)
+    with Session(postgres) as db:
+        servicio = FabricacionService(db)
+        formula = FORMULA
+
+        async def consultar_formula(_):
+            assert not db.in_transaction()
+            assert postgres.pool.checkedout() == 0
+            return formula
+
+        async def consultar_stock(_):
+            nonlocal formula
+            assert not db.in_transaction()
+            assert postgres.pool.checkedout() == 0
+            formula = {**FORMULA, **cambio}
+            return {"disponible": 100}
+
+        servicio.materiales.obtener_formula = consultar_formula
+        servicio.inventario.consultar_disponibilidad = consultar_stock
+        with pytest.raises(DomainError, match="requiere volver a validar") as error:
+            asyncio.run(servicio.validar(orden_id))
+        assert error.value.status_code == 409
+        assert not db.in_transaction()
+        orden = servicio.repo.get(orden_id)
+        assert orden.estado == EstadoFabricacion.REGISTRADA
+        assert orden.formula_snapshot is None

@@ -106,7 +106,7 @@ class FabricacionRepository:
 
     @contextmanager
     def bloquear_demanda(self, referencia_material: str) -> Iterator[None]:
-        """Serializa la comprobacion y el alta de HU09 en la misma transaccion."""
+        """Serializa las altas y los cambios de cantidad con la consulta de demanda de HU09."""
         try:
             if self.db.get_bind().dialect.name == "postgresql":
                 clave = func.hashtextextended(f"fabricacion:demanda:{referencia_material}", 0)
@@ -122,6 +122,20 @@ class FabricacionRepository:
     def get(self, fabricacion_id: str) -> Fabricacion | None:
         model = self.db.get(FabricacionModel, fabricacion_id, populate_existing=True)
         return self.to_entity(model) if model else None
+
+    def finalizar_lectura(self) -> None:
+        """Libera la sesión de lectura de la solicitud una vez materializada la captura."""
+        self.db.rollback()
+
+    def verificar_revision(self, entity: Fabricacion) -> None:
+        try:
+            revision = self.db.scalar(
+                select(FabricacionModel.revision_cierre).where(FabricacionModel.id == entity.id)
+            )
+        finally:
+            self.finalizar_lectura()
+        if revision != entity.revision_cierre:
+            raise DomainError("La orden fue actualizada por otra solicitud", 409)
 
     def verificar_notificacion_previa(self, notificacion_id: str) -> None:
         # Cierra la transaccion de lectura antes de consultar los servicios externos.
