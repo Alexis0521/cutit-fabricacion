@@ -567,12 +567,12 @@ def test_iniciar_returns_updated_fabricacion(api_client):
 def test_iniciar_returns_service_conflict(api_client):
     client, service = api_client
     entity_id = ID_ORDEN
-    service.iniciar.side_effect = DomainError("Solo se pueden iniciar órdenes Validadas", 409)
+    service.iniciar.side_effect = DomainError("No es posible iniciar la producción de la orden en su estado actual", 409)
 
     response = client.patch(f"/fabricaciones/{entity_id}/inicio")
 
     assert response.status_code == 409
-    assert response.json() == {"detail": "Solo se pueden iniciar órdenes Validadas"}
+    assert response.json() == {"detail": "No es posible iniciar la producción de la orden en su estado actual"}
 
 
 def test_iniciar_maps_missing_order_to_404(api_client):
@@ -620,7 +620,7 @@ def test_iniciar_rechaza_fabricante_no_asignado(api_client):
         "sub": "fab-2",
     }
     service.iniciar.side_effect = DomainError(
-        "Solo el fabricante asignado puede iniciar esta orden",
+        "No tiene autorización para realizar esta operación",
         403,
     )
 
@@ -1048,4 +1048,23 @@ def test_hu03_hu04_rechazan_rol_no_autorizado(
 
     service.formula.assert_not_awaited()
     service.validar.assert_not_awaited()
+    service.iniciar.assert_not_awaited()
+@pytest.mark.parametrize("fallo", [RuntimeError("error inesperado"), None])
+def test_formula_devuelve_503_si_falla_o_devuelve_un_esquema_invalido(api_client, fallo):
+    client, service = api_client
+    service.formula.side_effect = fallo
+    service.formula.return_value = {"insumos": []}
+
+    respuesta = client.get(f"/fabricaciones/{ID_ORDEN}/formula")
+
+    assert respuesta.status_code == 503
+    assert respuesta.json() == {"detail": "El módulo de Materiales no está disponible por el momento"}
+
+
+@pytest.mark.parametrize("headers", [{}, {"Authorization": "Bearer invalido"}])
+def test_inicio_rechaza_credenciales_invalidas(api_client, headers):
+    client, service = api_client
+    app.dependency_overrides.pop(current_user, None)
+    respuesta = client.patch(f"/fabricaciones/{ID_ORDEN}/inicio", headers=headers)
+    assert (respuesta.status_code, respuesta.json()) == (401, {"detail": "Acceso no autorizado"})
     service.iniciar.assert_not_awaited()

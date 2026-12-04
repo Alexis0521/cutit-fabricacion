@@ -36,6 +36,7 @@ def service(monkeypatch):
     )
     instance.repo.save = Mock()
     instance.repo.verificar_notificacion_no_registrada = Mock()
+    instance.repo.verificar_notificacion_previa = Mock()
     return instance
 
 
@@ -44,6 +45,7 @@ def service(monkeypatch):
                                        {"CAD-1": "PT-00001", "CAD-2": "PT-00001"}])
 async def test_http_no_deduce_datos_de_planificacion(service, monkeypatch, referencias):
     monkeypatch.setattr(settings, "inventario_producto_por_referencia", referencias)
+    service._validar_material_y_formula_notificacion = AsyncMock()
     with pytest.raises(DomainError) as error:
         await service.registrar_desde_notificacion(NOTIFICACION_STOCK_MOCK.id)
 
@@ -52,6 +54,10 @@ async def test_http_no_deduce_datos_de_planificacion(service, monkeypatch, refer
     assert requeridos[:3] == ["tipoProducto", "cantidad", "especificaciones"]
     assert ("referenciaProducto" in requeridos) == (len(referencias) != 1)
     service.inventario.consultar_disponibilidad.assert_awaited_once_with("PT-00001")
+    if len(referencias) == 1:
+        service._validar_material_y_formula_notificacion.assert_awaited_once_with("CAD-1")
+    else:
+        service._validar_material_y_formula_notificacion.assert_not_awaited()
     service.repo.save.assert_not_called()
 
 
@@ -89,6 +95,7 @@ async def test_mock_rechaza_formula_no_aprobada(monkeypatch, estado):
     service.materiales.obtener_formula = AsyncMock(return_value={"estado": estado})
     service.repo.save = Mock()
     service.repo.verificar_notificacion_no_registrada = Mock()
+    service.repo.verificar_notificacion_previa = Mock()
     with pytest.raises(DomainError) as error:
         await service.registrar_desde_notificacion(NOTIFICACION_STOCK_MOCK.id)
     assert error.value.status_code == 422
@@ -101,6 +108,7 @@ async def test_mock_uuid_desconocido_es_404(monkeypatch):
     monkeypatch.setattr(settings, "external_mode", "mock")
     service = FabricacionService(Mock())
     service.repo.verificar_notificacion_no_registrada = Mock()
+    service.repo.verificar_notificacion_previa = Mock()
     with pytest.raises(DomainError) as error:
         await service.registrar_desde_notificacion(UUID(int=1))
     assert error.value.status_code == 404
@@ -161,6 +169,7 @@ async def test_mock_conserva_errores_de_materiales(monkeypatch, metodo, campo, i
     monkeypatch.setattr(settings, "external_mode", "mock")
     service = FabricacionService(Mock())
     service.repo.verificar_notificacion_no_registrada = Mock()
+    service.repo.verificar_notificacion_previa = Mock()
     service.repo.save = Mock()
     request = httpx.Request("GET", "http://materiales/consulta")
     fallo = (
@@ -196,6 +205,7 @@ async def test_mock_no_duplica_demanda_cubierta_por_otra_orden(monkeypatch):
     monkeypatch.setattr(settings, "external_mode", "mock")
     service = FabricacionService(Mock())
     service.repo.verificar_notificacion_no_registrada = Mock()
+    service.repo.verificar_notificacion_previa = Mock()
     service.repo.bloquear_demanda = Mock(return_value=nullcontext())
     service.repo.buscar_orden_que_cubre_demanda = Mock(return_value=Mock(id="ORD-000100"))
     service.repo.save = Mock()
@@ -204,4 +214,18 @@ async def test_mock_no_duplica_demanda_cubierta_por_otra_orden(monkeypatch):
     assert error.value.status_code == 409
     assert error.value.extra["ordenId"] == "ORD-000100"
     service.repo.buscar_orden_que_cubre_demanda.assert_called_once_with("CAD-1", 8)
+    service.repo.save.assert_not_called()
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("modo", ["http", "mock"])
+async def test_formula_aprobada_pero_incompleta_no_permite_registro(service, monkeypatch, modo):
+    monkeypatch.setattr(settings, "external_mode", modo)
+    monkeypatch.setattr(settings, "inventario_producto_por_referencia", {"CAD-1": "PT-00001"})
+    service._consultar_formula = AsyncMock(return_value={"estado": "APROBADA", "items": []})
+    service.repo.bloquear_demanda = Mock()
+    with pytest.raises(DomainError) as error:
+        await service.registrar_desde_notificacion(NOTIFICACION_STOCK_MOCK.id)
+    assert error.value.status_code == 422
+    assert error.value.extra["campo"] == "formula"
+    service.repo.bloquear_demanda.assert_not_called()
     service.repo.save.assert_not_called()

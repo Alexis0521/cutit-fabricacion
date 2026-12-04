@@ -5,12 +5,15 @@ from typing import Any
 from app.core.exceptions import DomainError
 from app.domain.enums.estados import (
     EstadoFabricacion,
+    EstadoFormula,
     EstadoSincronizacion,
     TipoProducto,
 )
 from app.domain.validators import (
     MSG_CANTIDAD_PRODUCIDA_DIFERENTE,
     MSG_ESTADO_CIERRE,
+    MSG_ESTADO_INICIO,
+    validar_formula_aprobada,
 )
 
 MSG_NO_REQUIERE_SINCRONIZACION = "La orden no requiere sincronización"
@@ -62,9 +65,12 @@ class Fabricacion:
         self.formula_snapshot = formula
         self.estado = EstadoFabricacion.VALIDADA
 
-    def iniciar(self, formula: dict) -> None:
+    def asegurar_orden_validada(self) -> None:
         if self.estado != EstadoFabricacion.VALIDADA:
-            raise DomainError("Solo se pueden iniciar órdenes Validadas")
+            raise DomainError(MSG_ESTADO_INICIO, 409)
+
+    def iniciar(self, formula: dict) -> None:
+        self.asegurar_orden_validada()
         self.asegurar_formula_iniciable(formula)
         self.formula_version = str(formula["version"])
         self.formula_snapshot = formula
@@ -73,10 +79,15 @@ class Fabricacion:
 
     @staticmethod
     def asegurar_formula_iniciable(formula: dict) -> None:
-        if not isinstance(formula, dict) or not formula.get("version"):
+        if formula == {}:
+            raise DomainError("No existe una fórmula para esa referencia", 404)
+        if (
+            not isinstance(formula, dict)
+            or not formula.get("version")
+            or formula.get("estado") not in tuple(EstadoFormula)
+        ):
             raise DomainError("La fórmula está incompleta", 409)
-        if formula.get("estado") != "APROBADA":
-            raise DomainError("La fórmula ya no está aprobada", 409)
+        validar_formula_aprobada(formula.get("estado"))
 
     def invalidar_validacion(self) -> None:
         self.formula_snapshot = None

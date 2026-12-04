@@ -376,14 +376,14 @@ async def test_notificaciones_registra_callback_y_guarda_secreto_en_entorno(
     secret = "s" * 40
     install_http_handler(
         lambda request: captured.append(request)
-        or httpx.Response(
+        or (httpx.Response(404) if request.method == "GET" else httpx.Response(
             201,
             json={
                 "id": 1,
                 "url": "https://fabricacion.example.com/notificaciones/callbacks",
                 "secreto": secret,
             },
-        )
+        ))
     )
     monkeypatch.setattr(
         settings,
@@ -397,7 +397,9 @@ async def test_notificaciones_registra_callback_y_guarda_secreto_en_entorno(
         "https://fabricacion.example.com/notificaciones/callbacks"
     )
 
-    request = captured[0]
+    assert [r.method for r in captured] == ["GET", "PUT"]
+    assert captured[0].headers["X-API-Key"] == "fabricacion-api-key"
+    request = captured[1]
     assert request.method == "PUT"
     assert request.url.path == "/notificaciones/callbacks"
     assert request.headers["X-API-Key"] == "fabricacion-api-key"
@@ -456,3 +458,16 @@ async def test_notificaciones_expone_error_de_conexion(install_http_handler, mon
 
     with pytest.raises(httpx.ConnectError):
         await NotificacionesClient().notificar("COND-01", "Condición urgente")
+
+
+@pytest.mark.anyio
+async def test_callback_existente_sin_secreto_local_no_se_actualiza(
+    install_http_handler, monkeypatch,
+):
+    capturadas = []
+    install_http_handler(lambda request: capturadas.append(request) or httpx.Response(200, json={}))
+    monkeypatch.setattr(settings, "notificaciones_api_key", SecretStr("fabricacion-api-key"))
+    monkeypatch.setattr(settings, "notificaciones_callback_secret", SecretStr(""))
+    with pytest.raises(RuntimeError, match="NOTIFICACIONES_CALLBACK_SECRET"):
+        await NotificacionesClient().registrar_callback("https://fabricacion.example.com/callback")
+    assert [r.method for r in capturadas] == ["GET"]

@@ -123,6 +123,11 @@ class FabricacionRepository:
         model = self.db.get(FabricacionModel, fabricacion_id, populate_existing=True)
         return self.to_entity(model) if model else None
 
+    def verificar_notificacion_previa(self, notificacion_id: str) -> None:
+        # Cierra la transaccion de lectura antes de consultar los servicios externos.
+        with Session(self.db.get_bind()) as consulta:
+            FabricacionRepository(consulta).verificar_notificacion_no_registrada(notificacion_id)
+
     def verificar_notificacion_no_registrada(self, notificacion_id: str) -> None:
         orden_id = self.db.scalar(
             select(FabricacionModel.id).where(

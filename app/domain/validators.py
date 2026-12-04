@@ -24,6 +24,7 @@ MSG_ORDEN_NO_ENCONTRADA = "No se encontró la orden"
 MSG_CAMPOS_INMUTABLES = "El tipo de producto y la referencia no se pueden modificar"
 MSG_SIN_CAMBIOS = "No se indicó ningún dato a modificar"
 MSG_ESTADO_MODIFICACION = "La orden ya inició su producción y no puede modificarse"
+MSG_ESTADO_INICIO = "No es posible iniciar la producción de la orden en su estado actual"
 MSG_ESTADO_CIERRE = "No es posible cerrar la orden en su estado actual"
 MSG_CANTIDAD_PRODUCIDA_INVALIDA = (
     "La cantidad producida debe ser un número entero mayor que cero"

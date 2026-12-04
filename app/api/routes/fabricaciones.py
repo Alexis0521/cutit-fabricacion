@@ -21,7 +21,10 @@ from app.application.schemas.fabricacion_schema import (
     ValidacionError,
     ValidacionResult,
 )
-from app.application.services.fabricacion_service import FabricacionService
+from app.application.services.fabricacion_service import (
+    MSG_MATERIALES_NO_DISPONIBLE,
+    FabricacionService,
+)
 from app.core.config import settings
 from app.core.exceptions import DomainError
 from app.core.security import require_roles
@@ -185,8 +188,14 @@ async def iniciar(
 async def formula(
     fabricacion_id: OrdenId,
     service: FabricacionService = Depends(get_fabricacion_service),
-    _: dict = Depends(require_roles("FABRICANTE", "GERENTE_FABRICACION", "ENCARGADO_ENSAMBLAJE")),) -> dict:
-    return await service.formula(fabricacion_id)
+    _: dict = Depends(require_roles("FABRICANTE", "GERENTE_FABRICACION", "ENCARGADO_ENSAMBLAJE")),
+) -> FormulaRead:
+    try:
+        return FormulaRead.model_validate(await service.formula(fabricacion_id))
+    except DomainError:
+        raise
+    except Exception as exc:
+        raise DomainError(MSG_MATERIALES_NO_DISPONIBLE, 503) from exc
 
 
 @router.post(
