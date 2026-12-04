@@ -32,7 +32,9 @@ NOTIFICACION_STOCK_MOCK = ItemNotificacionResponse(
 
 
 class NotificacionesClient:
-    async def obtener_estado(self, notificacion_id: UUID) -> ItemNotificacionResponse | None:
+    async def obtener_estado(
+        self, notificacion_id: UUID
+    ) -> ItemNotificacionResponse | None:
         if settings.external_mode == "mock":
             return NOTIFICACION_STOCK_MOCK if notificacion_id == NOTIFICACION_STOCK_MOCK.id else None
 

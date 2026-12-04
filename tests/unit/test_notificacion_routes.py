@@ -15,6 +15,9 @@ def api_client():
     previous_overrides = app.dependency_overrides.copy()
     service = Mock()
     service.registrar_desde_notificacion = AsyncMock()
+    service.listar_notificaciones_stock = AsyncMock(return_value={"items": []})
+    service.consultar_notificaciones_bajo_stock = AsyncMock()
+    service.marcar_notificacion_leida = AsyncMock()
 
     app.dependency_overrides[get_fabricacion_service] = lambda: service
     app.dependency_overrides[current_user] = lambda: {
@@ -250,3 +253,29 @@ def test_stock_reporta_fallo_externo_o_datos_sin_urgencia(stock_client, fallo):
     assert respuesta.json()["detail"] == "El módulo de Notificaciones no está disponible por el momento"
     if fallo == "minimo_cero":
         assert respuesta.json()["motivo"] == "El stock mínimo es cero"
+
+
+@pytest.mark.parametrize("params", [{}, {"leida": "false"}])
+def test_hu08_entrega_al_servicio_los_filtros_de_la_ruta(api_client, params):
+    client, service = api_client
+    respuesta = client.get(STOCK_PATH, params=params)
+    assert respuesta.status_code == 200
+    assert respuesta.json() == {"items": []}
+    filtros = service.listar_notificaciones_stock.await_args.args[0]
+    assert filtros.model_dump() == {"leida": params.get("leida"), "desde": None, "hasta": None}
+
+
+@pytest.mark.parametrize("campo", ["desde", "hasta"])
+def test_hu08_rechaza_fechas_malformadas_antes_del_servicio(api_client, campo):
+    client, service = api_client
+    assert client.get(STOCK_PATH, params={campo: "fecha-invalida"}).status_code == 422
+    service.listar_notificaciones_stock.assert_not_awaited()
+
+
+def test_hu08_no_publica_rutas_duplicadas_ni_patch_sin_contrato(api_client):
+    client, _ = api_client
+    paths = client.get("/openapi.json").json()["paths"]
+    assert STOCK_PATH in paths
+    assert "/notificaciones/estado" not in paths
+    assert all(not ruta.endswith("/leida") for ruta in paths)
+    assert client.patch(f"/notificaciones/estado/{uuid4()}/leida").status_code == 404

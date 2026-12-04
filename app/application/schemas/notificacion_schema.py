@@ -1,5 +1,5 @@
 import re
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 from uuid import UUID
 
@@ -85,6 +85,11 @@ class NotificacionStock(BaseModel):
     stockMinimo: int = Field(strict=True, ge=0)
     fechaRegistro: AwareDatetime
     leida: bool
+
+    @field_validator("fechaRegistro")
+    @classmethod
+    def fecha_registro_en_utc(cls, valor: datetime) -> datetime:
+        return valor.astimezone(UTC)
 
 
 class NotificacionesStockListado(BaseModel):
