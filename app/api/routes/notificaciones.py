@@ -2,6 +2,7 @@ import hashlib
 import hmac
 import re
 from datetime import UTC, datetime, timedelta
+from uuid import UUID
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
 from pydantic import ValidationError
@@ -23,6 +24,35 @@ from app.infrastructure.database.models import NotificacionCallbackModel
 
 router = APIRouter(tags=["Notificaciones"])
 _HEX_SHA256 = re.compile(r"^[0-9a-fA-F]{64}$")
+
+
+@router.get("/notificaciones/estado", status_code=200)
+async def consultar_notificaciones_bajo_stock(
+    leida: bool | None = None,
+    desde: datetime | None = None,
+    hasta: datetime | None = None,
+    service: FabricacionService = Depends(get_fabricacion_service),
+    _: dict = Depends(require_roles("GERENTE_FABRICACION")),
+) -> dict:
+    return await service.consultar_notificaciones_bajo_stock(
+        leida=leida,
+        desde=desde,
+        hasta=hasta,
+    )
+
+
+@router.patch(
+    "/notificaciones/estado/{notificacion_id}/leida",
+    status_code=200,
+)
+async def marcar_notificacion_leida(
+    notificacion_id: UUID,
+    service: FabricacionService = Depends(get_fabricacion_service),
+    _: dict = Depends(require_roles("GERENTE_FABRICACION")),
+) -> dict:
+    return await service.marcar_notificacion_leida(
+        notificacion_id
+    )
 
 
 @router.post("/fabricaciones/desde-notificacion", status_code=201)

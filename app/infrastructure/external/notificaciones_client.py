@@ -30,7 +30,79 @@ NOTIFICACION_STOCK_MOCK = ItemNotificacionResponse(
 
 
 class NotificacionesClient:
-    async def obtener_estado(self, notificacion_id: UUID) -> ItemNotificacionResponse | None:
+    async def consultar_bajo_stock(
+        self,
+        leida: bool | None = None,
+        desde: datetime | None = None,
+        hasta: datetime | None = None,
+    ) -> list[dict]:
+        if settings.external_mode == "mock":
+            return []
+
+        params: dict[str, str | int] = {
+            "tipo": "STOCK_BAJO_PRODUCTO",
+            "pagina": 1,
+            "tamano": 100,
+        }
+
+        if leida is not None:
+            params["leida"] = str(leida).lower()
+
+        if desde is not None:
+            params["desde"] = desde.isoformat()
+
+        if hasta is not None:
+            params["hasta"] = hasta.isoformat()
+
+        notificaciones: list[dict] = []
+        pagina = 1
+
+        async with httpx.AsyncClient(
+            timeout=settings.external_timeout_seconds
+        ) as client:
+            while True:
+                params["pagina"] = pagina
+
+                response = await client.get(
+                    f"{settings.notificaciones_base_url.rstrip('/')}"
+                    "/notificaciones/estado",
+                    headers=self._api_key_header(),
+                    params=params,
+                )
+
+                response.raise_for_status()
+
+                if response.status_code != 200:
+                    raise httpx.HTTPStatusError(
+                        "Notificaciones devolvió un estado inesperado",
+                        request=response.request,
+                        response=response,
+                    )
+
+                listado = ListadoNotificacionesResponse.model_validate(
+                response.json()
+                )
+
+                if listado.pagina != pagina:
+                    raise ValueError(
+                        "Notificaciones devolvió una página inesperada"
+                    )
+
+                notificaciones.extend(
+                    item.model_dump(mode="json")
+                    for item in listado.items
+                )
+
+                if pagina >= listado.totalPaginas:
+                    break
+
+                pagina += 1
+
+        return notificaciones
+
+    async def obtener_estado(
+        self, notificacion_id: UUID
+    ) -> ItemNotificacionResponse | None:
         if settings.external_mode == "mock":
             return NOTIFICACION_STOCK_MOCK if notificacion_id == NOTIFICACION_STOCK_MOCK.id else None
 
@@ -60,6 +132,40 @@ class NotificacionesClient:
                         break
                     params["pagina"] = listado.pagina + 1
         return None
+
+
+    async def marcar_como_leida(
+        self, notificacion_id: str
+    ) -> dict[str, object] | None:
+        if settings.external_mode == "mock":
+            return None
+
+        notification_id = UUID(notificacion_id)
+
+        async with httpx.AsyncClient(
+            timeout=settings.external_timeout_seconds
+        ) as client:
+            response = await client.patch(
+                f"{settings.notificaciones_base_url.rstrip('/')}"
+                f"/notificaciones/estado/{notification_id}/leida",
+                headers=self._api_key_header(),
+            )
+
+            response.raise_for_status()
+
+            if response.status_code != 200:
+                raise ValueError(
+                    "Notificaciones devolvió un estado inesperado"
+                )
+
+            resultado = response.json()
+
+            if not isinstance(resultado, dict):
+                raise TypeError(
+                    "Notificaciones devolvió una respuesta inválida"
+                )
+
+            return resultado
 
     async def notificar(
         self,
