@@ -223,3 +223,14 @@ def test_callback_indica_secreto_no_configurado(callback_client, monkeypatch):
     assert response.json() == {
         "detail": "El secreto de callback de Notificaciones no está configurado"
     }
+
+
+def test_callback_rechaza_alerta_de_stock_que_no_emite_inventario(callback_client):
+    client, test_session = callback_client
+    payload = make_low_stock_payload()
+    payload["equipoEmisor"] = "fabricacion"
+    body, headers = signed_headers(payload)
+    response = client.post("/notificaciones/callbacks", content=body, headers=headers)
+    assert response.status_code == 422
+    with test_session() as db:
+        assert db.scalar(select(NotificacionCallbackModel)) is None

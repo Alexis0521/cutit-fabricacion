@@ -1,9 +1,9 @@
 import re
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
 class CondicionUrgenteCreate(BaseModel):
@@ -32,7 +32,7 @@ class ItemNotificacionResponse(BaseModel):
     tipo: str
     destino: str
     mensaje: str
-    fechaRegistro: datetime
+    fechaRegistro: AwareDatetime
     estado: str
     leida: bool = Field(strict=True)
     productoId: str | None = None
@@ -48,6 +48,52 @@ class ListadoNotificacionesResponse(BaseModel):
     totalPaginas: int = Field(strict=True, ge=0)
     total: int = Field(strict=True, ge=0)
     mensaje: str | None = None
+
+
+class FiltrosNotificacionesStock(BaseModel):
+    leida: Literal["true", "false"] | None = None
+    desde: AwareDatetime | None = None
+    hasta: AwareDatetime | None = None
+
+    @field_validator("desde", "hasta", mode="before")
+    @classmethod
+    def fecha_iso(cls, valor: Any) -> Any:
+        if valor == "":
+            return None
+        if isinstance(valor, str):
+            return datetime.fromisoformat(valor)
+        return valor
+
+    @field_validator("desde", "hasta")
+    @classmethod
+    def fecha_utc(cls, valor: datetime | None) -> datetime | None:
+        if valor is not None and valor.utcoffset() != timedelta(0):
+            raise ValueError("Las fechas deben estar en UTC")
+        return valor
+
+    @field_validator("leida", mode="before")
+    @classmethod
+    def lectura_opcional(cls, valor: Any) -> Any:
+        return None if valor == "" else valor
+
+
+class NotificacionStock(BaseModel):
+    id: UUID
+    productoId: str = Field(pattern=r"\S")
+    nombre: str = Field(pattern=r"\S")
+    stockActual: int = Field(strict=True, ge=0)
+    stockMinimo: int = Field(strict=True, ge=0)
+    fechaRegistro: AwareDatetime
+    leida: bool
+
+    @field_validator("fechaRegistro")
+    @classmethod
+    def fecha_registro_en_utc(cls, valor: datetime) -> datetime:
+        return valor.astimezone(UTC)
+
+
+class NotificacionesStockListado(BaseModel):
+    items: list[NotificacionStock]
 
 
 class NotificacionCallback(BaseModel):
@@ -99,7 +145,8 @@ class NotificacionCallback(BaseModel):
                 for value in (actual, minimo)
             )
             if (
-                not id_valido
+                self.equipoEmisor != "inventario"
+                or not id_valido
                 or not isinstance(nombre, str)
                 or not 1 <= len(nombre) <= 100
                 or not nombre.strip()

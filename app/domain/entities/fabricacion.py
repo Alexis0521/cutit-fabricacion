@@ -5,12 +5,15 @@ from typing import Any
 from app.core.exceptions import DomainError
 from app.domain.enums.estados import (
     EstadoFabricacion,
+    EstadoFormula,
     EstadoSincronizacion,
     TipoProducto,
 )
 from app.domain.validators import (
     MSG_CANTIDAD_PRODUCIDA_DIFERENTE,
     MSG_ESTADO_CIERRE,
+    MSG_ESTADO_INICIO,
+    validar_formula_aprobada,
 )
 
 MSG_NO_REQUIERE_SINCRONIZACION = "La orden no requiere sincronización"
@@ -49,6 +52,7 @@ class Fabricacion:
     salida_inventario: dict | None = None
     revision_cierre: int = 0
     notificacion_origen_id: str | None = None
+    modo_produccion: str | None = None
 
     def __post_init__(self) -> None:
         if self.cantidad <= 0:
@@ -56,22 +60,40 @@ class Fabricacion:
         if self.observaciones and len(self.observaciones) > 250:
             raise DomainError("Las observaciones no pueden superar 250 caracteres", 422)
 
-    def validar(self) -> None:
+    def validar(self, formula: dict | None = None) -> None:
         if self.estado != EstadoFabricacion.REGISTRADA:
             raise DomainError("Solo se pueden validar órdenes Registradas")
+        self.formula_snapshot = formula
         self.estado = EstadoFabricacion.VALIDADA
 
-    def iniciar(self, formula: dict) -> None:
+    def asegurar_orden_validada(self) -> None:
         if self.estado != EstadoFabricacion.VALIDADA:
-            raise DomainError("Solo se pueden iniciar órdenes Validadas")
-        if not isinstance(formula, dict) or not formula.get("version"):
-            raise DomainError("La fórmula está incompleta", 409)
-        if formula.get("estado") != "APROBADA":
-            raise DomainError("La fórmula ya no está aprobada", 409)
+            raise DomainError(MSG_ESTADO_INICIO, 409)
+
+    def iniciar(self, formula: dict) -> None:
+        self.asegurar_orden_validada()
+        self.asegurar_formula_iniciable(formula)
         self.formula_version = str(formula["version"])
         self.formula_snapshot = formula
         self.started_at = datetime.now(UTC)
         self.estado = EstadoFabricacion.EN_PROCESO
+
+    @staticmethod
+    def asegurar_formula_iniciable(formula: dict) -> None:
+        if formula == {}:
+            raise DomainError("No existe una fórmula para esa referencia", 404)
+        version = formula.get("version") if isinstance(formula, dict) else None
+        if (
+            not (type(version) is int or (isinstance(version, str) and version.strip()))
+            or formula.get("estado") not in tuple(EstadoFormula)
+        ):
+            raise DomainError("La fórmula está incompleta", 409)
+        validar_formula_aprobada(formula.get("estado"))
+
+    def invalidar_validacion(self) -> None:
+        self.formula_snapshot = None
+        self.modo_produccion = None
+        self.estado = EstadoFabricacion.REGISTRADA
 
     def asegurar_en_proceso(self) -> None:
         if self.estado != EstadoFabricacion.EN_PROCESO:

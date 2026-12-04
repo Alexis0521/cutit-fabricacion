@@ -1,12 +1,13 @@
 import re
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import date, datetime
 from typing import Any
 
 from app.core.exceptions import DomainError
-from app.domain.enums.estados import EstadoFormula, TipoProducto
+from app.domain.enums.estados import EstadoFabricacion, EstadoFormula, TipoProducto
 
 MAX_OBSERVACIONES = 250
+MAX_CANTIDAD_ORDEN = 2**31 - 1  # PostgreSQL INTEGER
 
 MSG_DATOS_OBLIGATORIOS = "Faltan datos obligatorios"
 MSG_TIPO_INVALIDO = "El tipo de producto no es válido"
@@ -21,6 +22,10 @@ MSG_FORMULA_RECHAZADA = (
     "La fórmula de la referencia fue rechazada por infracción de patente y no puede fabricarse"
 )
 MSG_ORDEN_NO_ENCONTRADA = "No se encontró la orden"
+MSG_CAMPOS_INMUTABLES = "El tipo de producto y la referencia no se pueden modificar"
+MSG_SIN_CAMBIOS = "No se indicó ningún dato a modificar"
+MSG_ESTADO_MODIFICACION = "La orden ya inició su producción y no puede modificarse"
+MSG_ESTADO_INICIO = "No es posible iniciar la producción de la orden en su estado actual"
 MSG_ESTADO_CIERRE = "No es posible cerrar la orden en su estado actual"
 MSG_CANTIDAD_PRODUCIDA_INVALIDA = (
     "La cantidad producida debe ser un número entero mayor que cero"
@@ -30,6 +35,8 @@ MSG_CANTIDAD_PRODUCIDA_DIFERENTE = (
 )
 MSG_FECHA_CIERRE_INVALIDA = "La fecha de cierre no es válida (use el formato AAAA-MM-DD)"
 MSG_FECHA_CIERRE_FUTURA = "La fecha de cierre no puede ser una fecha futura"
+
+TIPOS_INSUMOS_TERCEROS = {"Motosierra", "Kit complementario"}
 
 _FORMATO_FECHA = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 
@@ -69,16 +76,20 @@ def _faltantes(
     ]
 
 
-def _validar_especificaciones(especificaciones: Any) -> dict[str, Any]:
+def validar_especificaciones(especificaciones: Any) -> dict[str, Any]:
     if not isinstance(especificaciones, dict):
         raise DomainError(MSG_SIN_ESPECIFICACIONES, 422)
-    atributos = {k: v for k, v in especificaciones.items() if not _vacio(v)}
+    atributos = {
+        nombre: valor
+        for nombre, valor in especificaciones.items()
+        if isinstance(nombre, str) and nombre.strip() and not _vacio(valor) and valor not in ({}, [])
+    }
     if not atributos:
         raise DomainError(MSG_SIN_ESPECIFICACIONES, 422)
     return atributos
 
 
-def _validar_insumos(insumos: Any) -> list[dict[str, Any]]:
+def validar_insumos(insumos: Any) -> list[dict[str, Any]]:
     if insumos is None:
         return []
     if not isinstance(insumos, list):
@@ -87,8 +98,8 @@ def _validar_insumos(insumos: Any) -> list[dict[str, Any]]:
     for insumo in insumos:
         if (
             not isinstance(insumo, dict)
-            or _vacio(insumo.get("tipo"))
             or not isinstance(insumo.get("tipo"), str)
+            or insumo["tipo"].strip() not in TIPOS_INSUMOS_TERCEROS
             or not _es_entero_positivo(insumo.get("cantidad"))
         ):
             raise DomainError(MSG_INSUMOS_INVALIDOS, 422)
@@ -96,7 +107,7 @@ def _validar_insumos(insumos: Any) -> list[dict[str, Any]]:
     return resultado
 
 
-def _validar_observaciones(observaciones: Any) -> str | None:
+def validar_observaciones(observaciones: Any) -> str | None:
     if observaciones is None:
         return None
     if not isinstance(observaciones, str):
@@ -104,6 +115,12 @@ def _validar_observaciones(observaciones: Any) -> str | None:
     if len(observaciones) > MAX_OBSERVACIONES:
         raise DomainError(MSG_OBSERVACIONES_LARGAS, 422)
     return observaciones
+
+
+def validar_cantidad(cantidad: Any) -> int:
+    if not _es_entero_positivo(cantidad) or cantidad > MAX_CANTIDAD_ORDEN:
+        raise DomainError(MSG_CANTIDAD_INVALIDA, 422)
+    return cantidad
 
 
 def validar_datos_registro(
@@ -125,10 +142,9 @@ def validar_datos_registro(
         raise DomainError(MSG_TIPO_INVALIDO, 422)
     if not isinstance(referencia, str):
         raise DomainError(MSG_REFERENCIA_INVALIDA, 422)
-    if not _es_entero_positivo(cantidad):
-        raise DomainError(MSG_CANTIDAD_INVALIDA, 422)
+    cantidad = validar_cantidad(cantidad)
 
-    atributos = _validar_especificaciones(especificaciones) if exigir_especificaciones else (
+    atributos = validar_especificaciones(especificaciones) if exigir_especificaciones else (
         especificaciones if isinstance(especificaciones, dict) else {}
     )
     return DatosOrden(
@@ -136,8 +152,8 @@ def validar_datos_registro(
         referencia_material=referencia.strip(),
         cantidad=cantidad,
         especificaciones=atributos,
-        insumos_terceros=_validar_insumos(insumos_terceros),
-        observaciones=_validar_observaciones(observaciones),
+        insumos_terceros=validar_insumos(insumos_terceros),
+        observaciones=validar_observaciones(observaciones),
     )
 
 
@@ -192,3 +208,12 @@ def validar_datos_cierre(
     if fecha > hoy:
         raise DomainError(MSG_FECHA_CIERRE_FUTURA, 422)
     return DatosCierre(cantidad_producida=cantidad_producida, fecha_cierre=fecha)
+
+@dataclass(frozen=True)
+class FiltrosOrdenes:
+    estado: EstadoFabricacion | None
+    tipo: TipoProducto | None
+    referencia: str | None
+    desde: datetime | None
+    hasta_exclusiva: datetime | None
+    urgencia: bool

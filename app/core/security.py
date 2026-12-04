@@ -1,3 +1,4 @@
+import math
 from collections.abc import Callable
 from typing import Any
 
@@ -22,18 +23,29 @@ def current_user(
     try:
         payload = jwt.decode(
             credentials.credentials,
-            settings.jwt_secret,
+            settings.jwt_secret.get_secret_value(),
             algorithms=[settings.jwt_algorithm],
+            options={"require": ["exp", "sub"]},
         )
-    except jwt.PyJWTError as exc:
+    except (jwt.PyJWTError, TypeError, ValueError, OverflowError) as exc:
         raise HTTPException(
             status_code=401,
             detail="Acceso no autorizado",
         ) from exc
 
+    expiracion = payload["exp"]
+    identidad = payload["sub"]
+    if (
+        type(expiracion) not in (int, float)
+        or (isinstance(expiracion, float) and not math.isfinite(expiracion))
+        or not isinstance(identidad, str)
+        or not identidad.strip()
+    ):
+        raise HTTPException(status_code=401, detail="Acceso no autorizado")
+
     role = payload.get("role")
 
-    if role not in settings.allowed_roles:
+    if not isinstance(role, str) or role not in settings.allowed_roles:
         raise HTTPException(
             status_code=403,
             detail="No tiene autorización para realizar esta operación",
