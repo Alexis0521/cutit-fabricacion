@@ -94,6 +94,27 @@ class NotificacionesClient:
                 break
             params["pagina"] = listado.pagina + 1
 
+    async def marcar_leida(self, notificacion_id: UUID) -> bool:
+        """PATCH /notificaciones/estado/{id}/leida. Devuelve False si Notificaciones no la encuentra."""
+        if settings.external_mode == "mock":
+            return notificacion_id == NOTIFICACION_STOCK_MOCK.id
+
+        headers = self._api_key_header()
+        async with httpx.AsyncClient(timeout=settings.external_timeout_seconds) as client:
+            response = await client.patch(
+                f"{settings.notificaciones_base_url.rstrip('/')}"
+                f"/notificaciones/estado/{notificacion_id}/leida",
+                headers=headers,
+            )
+        if response.status_code == 404 and self._es_error_de_negocio(response):
+            # Notificaciones responde {"mensaje": ...} cuando la notificación no existe.
+            # Un 404 sin ese formato significa que la ruta aún no está publicada.
+            return False
+        response.raise_for_status()
+        if response.status_code != 200:
+            raise ValueError("Notificaciones devolvió un estado inesperado")
+        return True
+
     async def notificar(
         self,
         codigo_condicion: str,
@@ -173,6 +194,18 @@ class NotificacionesClient:
         if not api_key:
             raise RuntimeError("Configure NOTIFICACIONES_API_KEY para usar Notificaciones")
         return {"X-API-Key": api_key}
+
+    @staticmethod
+    def _es_error_de_negocio(response: httpx.Response) -> bool:
+        try:
+            cuerpo = response.json()
+        except ValueError:
+            return False
+        return isinstance(cuerpo, dict) and isinstance(cuerpo.get("mensaje"), str)
+
+    @staticmethod
+    def validar_url_callback(url: str) -> None:
+        NotificacionesClient._validate_callback_url(url)
 
     @staticmethod
     def _validate_callback_url(url: str) -> None:

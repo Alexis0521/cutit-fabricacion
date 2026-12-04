@@ -64,6 +64,8 @@ MSG_MATERIALES_NO_DISPONIBLE = "El módulo de Materiales no está disponible por
 MSG_NOTIFICACIONES_NO_DISPONIBLE = (
     "El módulo de Notificaciones no está disponible por el momento"
 )
+MSG_NOTIFICACION_NO_ENCONTRADA = "Notificación no encontrada"
+MSG_URL_CALLBACK_INVALIDA = "La URL del callback debe ser una dirección HTTPS válida"
 MSG_DATOS_NOTIFICACION_INVALIDOS = (
     "No fue posible obtener los datos de la orden desde la notificación"
 )
@@ -108,6 +110,36 @@ class FabricacionService:
         return NotificacionesStockListado(items=sorted(
             alertas.values(), key=lambda alerta: Fraction(alerta.stockActual, alerta.stockMinimo),
         ))
+
+    async def marcar_notificacion_leida(self, notificacion_id: UUID) -> None:
+        """HU_CSFAB_08 (4.1): marca la notificación como leída directamente en Notificaciones."""
+        try:
+            encontrada = await self.notificaciones.marcar_leida(notificacion_id)
+        except (httpx.HTTPError, TypeError, ValueError, RuntimeError) as exc:
+            raise DomainError(MSG_NOTIFICACIONES_NO_DISPONIBLE, 503) from exc
+        if not encontrada:
+            raise DomainError(MSG_NOTIFICACION_NO_ENCONTRADA, 404)
+
+    async def registrar_callback_notificaciones(self, url: str | None = None) -> str:
+        """HU_CSFAB_08: registra en Notificaciones la URL https donde Fabricación recibe los POST."""
+        destino = (url or settings.fabricacion_callback_url or "").strip()
+        try:
+            NotificacionesClient.validar_url_callback(destino)
+        except ValueError as exc:
+            raise DomainError(MSG_URL_CALLBACK_INVALIDA, 422) from exc
+        try:
+            await self.notificaciones.registrar_callback(destino)
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code == 422:
+                # Notificaciones exige una dirección https pública.
+                raise DomainError(MSG_URL_CALLBACK_INVALIDA, 422) from exc
+            raise DomainError(MSG_NOTIFICACIONES_NO_DISPONIBLE, 503) from exc
+        except RuntimeError as exc:
+            # Falta configuración local (API Key o secreto del callback).
+            raise DomainError(MSG_NOTIFICACIONES_NO_DISPONIBLE, 503, {"motivo": str(exc)}) from exc
+        except (httpx.HTTPError, TypeError, ValueError) as exc:
+            raise DomainError(MSG_NOTIFICACIONES_NO_DISPONIBLE, 503) from exc
+        return destino
 
     async def _obtener_datos_desde_notificacion(self, notificacion_id: UUID) -> DatosOrden:
         try:

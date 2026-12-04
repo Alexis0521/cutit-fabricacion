@@ -272,10 +272,12 @@ def test_hu08_rechaza_fechas_malformadas_antes_del_servicio(api_client, campo):
     service.listar_notificaciones_stock.assert_not_awaited()
 
 
-def test_hu08_no_publica_rutas_duplicadas_ni_patch_sin_contrato(api_client):
+def test_hu08_no_publica_rutas_duplicadas_y_solo_un_patch_de_lectura(api_client):
     client, _ = api_client
     paths = client.get("/openapi.json").json()["paths"]
     assert STOCK_PATH in paths
     assert "/notificaciones/estado" not in paths
-    assert all(not ruta.endswith("/leida") for ruta in paths)
+    assert [ruta for ruta in paths if ruta.endswith("/leida")] == [
+        f"{STOCK_PATH}/{{notificacion_id}}/leida"
+    ]
     assert client.patch(f"/notificaciones/estado/{uuid4()}/leida").status_code == 404

@@ -96,6 +96,20 @@ class NotificacionesStockListado(BaseModel):
     items: list[NotificacionStock]
 
 
+class NotificacionLeidaResult(BaseModel):
+    mensaje: str
+    id: UUID
+
+
+class CallbackRegistro(BaseModel):
+    url: str | None = None
+
+
+class CallbackRegistrado(BaseModel):
+    mensaje: str
+    url: str
+
+
 class NotificacionCallback(BaseModel):
     model_config = ConfigDict(extra="allow")
 
