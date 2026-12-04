@@ -2,7 +2,6 @@ import hashlib
 import hmac
 import re
 from datetime import UTC, datetime, timedelta
-from uuid import UUID
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
 from pydantic import ValidationError
@@ -47,30 +46,6 @@ async def desde_notificacion(
         id=entity.id,
         estado=entity.estado,
     )
-
-
-@router.patch(
-    "/fabricaciones/desde-notificacion/{notificacion_id}/atendida",
-    status_code=200,
-)
-async def marcar_notificacion_atendida(
-    notificacion_id: UUID,
-    service: FabricacionService = Depends(get_fabricacion_service),
-    _: dict = Depends(require_roles("GERENTE_FABRICACION")),
-) -> dict:
-    try:
-        return await service.marcar_notificacion_atendida(
-            notificacion_id
-        )
-
-    except DomainError:
-        raise
-
-    except Exception as exc:
-        raise DomainError(
-            "La operación no pudo completarse, intente nuevamente más tarde",
-            500,
-        ) from exc
 
 
 @router.post("/notificaciones/callbacks", status_code=204)

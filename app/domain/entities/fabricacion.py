@@ -48,6 +48,7 @@ class Fabricacion:
     ingreso_inventario: dict | None = None
     salida_inventario: dict | None = None
     revision_cierre: int = 0
+    notificacion_origen_id: str | None = None
 
     def __post_init__(self) -> None:
         if self.cantidad <= 0:

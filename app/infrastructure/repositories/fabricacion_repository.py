@@ -1,4 +1,5 @@
 from sqlalchemy import select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.exceptions import DomainError
@@ -24,6 +25,7 @@ class FabricacionRepository:
         model = self.db.get(FabricacionModel, entity.id)
         data = {
             "referencia_material": entity.referencia_material,
+            "notificacion_origen_id": entity.notificacion_origen_id,
             "tipo_producto": entity.tipo_producto,
             "cantidad": entity.cantidad,
             "observaciones": entity.observaciones,
@@ -50,7 +52,13 @@ class FabricacionRepository:
         else:
             for key, value in data.items():
                 setattr(model, key, value)
-        self.db.commit()
+        try:
+            self.db.commit()
+        except IntegrityError:
+            self.db.rollback()
+            if entity.notificacion_origen_id:
+                self.verificar_notificacion_no_registrada(entity.notificacion_origen_id)
+            raise
         self.db.refresh(model)
         return self.to_entity(model)
 
@@ -88,6 +96,19 @@ class FabricacionRepository:
         model = self.db.get(FabricacionModel, fabricacion_id)
         return self.to_entity(model) if model else None
 
+    def verificar_notificacion_no_registrada(self, notificacion_id: str) -> None:
+        orden_id = self.db.scalar(
+            select(FabricacionModel.id).where(
+                FabricacionModel.notificacion_origen_id == notificacion_id
+            )
+        )
+        if orden_id is not None:
+            raise DomainError(
+                "Ya existe una orden para esta notificación", 409,
+                {"ordenId": orden_id, "notificacionId": notificacion_id,
+                 "puedeMarcarComoAtendida": False},
+            )
+
     def buscar_orden_que_cubre_demanda(
         self,
         referencia_material: str,
@@ -122,6 +143,7 @@ class FabricacionRepository:
     def to_entity(model: FabricacionModel) -> Fabricacion:
         entity = Fabricacion(
             referencia_material=model.referencia_material,
+            notificacion_origen_id=model.notificacion_origen_id,
             tipo_producto=model.tipo_producto,
             cantidad=model.cantidad,
             observaciones=model.observaciones,

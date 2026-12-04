@@ -27,6 +27,29 @@ class CondicionUrgenteCreate(BaseModel):
         return value
 
 
+class ItemNotificacionResponse(BaseModel):
+    id: UUID
+    tipo: str
+    destino: str
+    mensaje: str
+    fechaRegistro: datetime
+    estado: str
+    leida: bool = Field(strict=True)
+    productoId: str | None = None
+    nombre: str | None = None
+    stockActual: int | None = Field(default=None, strict=True)
+    stockMinimo: int | None = Field(default=None, strict=True)
+
+
+class ListadoNotificacionesResponse(BaseModel):
+    items: list[ItemNotificacionResponse]
+    pagina: int = Field(strict=True, ge=1)
+    tamano: int = Field(strict=True, ge=1, le=100)
+    totalPaginas: int = Field(strict=True, ge=0)
+    total: int = Field(strict=True, ge=0)
+    mensaje: str | None = None
+
+
 class NotificacionCallback(BaseModel):
     model_config = ConfigDict(extra="allow")
 
