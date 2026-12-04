@@ -5,6 +5,7 @@ import httpx
 import pytest
 
 from app.application.schemas.fabricacion_schema import (
+    ConsultaFabricaciones,
     FabricacionCierre,
     FabricacionCreate,
     FabricacionUpdate,
@@ -1358,16 +1359,17 @@ def test_obtener_falla_si_no_existe_la_fabricacion(make_service):
     assert error.value.status_code == 404
 
 
-def test_listar_calcula_offset_de_pagina_y_devuelve_resultados(make_service):
-    first = make_fabricacion()
-    second = make_fabricacion(estado=EstadoFabricacion.VALIDADA)
-    service, repository, _, _ = make_service()
-    repository.list.return_value = [first, second]
+@pytest.mark.anyio
+async def test_listar_calcula_offset_de_pagina_y_devuelve_resultados(make_service):
+    service, repository, _, inventario = make_service()
+    repository.listar_resumen.return_value = ([], 21)
+    pagina, filtros = ConsultaFabricaciones(pagina=3, estado="Validada").validar_filtros(-5)
 
-    result = service.listar(page=3, estado="Validada")
+    result = await service.listar(pagina, filtros)
 
-    assert result == [first, second]
-    repository.list.assert_called_once_with(40, 20, "Validada")
+    assert result.model_dump() == {"items": [], "pagina": 3, "tamano": 20, "total": 21}
+    repository.listar_resumen.assert_called_once_with(filtros, 40, 20, None)
+    inventario.consultar_disponibilidad.assert_not_awaited()
 
 
 @pytest.mark.anyio

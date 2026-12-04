@@ -1,13 +1,15 @@
 from collections.abc import Iterator
 from contextlib import contextmanager
 
-from sqlalchemy import false, func, select, update
+from sqlalchemy import case, false, func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
+from sqlalchemy.sql.elements import ColumnElement
 
 from app.core.exceptions import DomainError
 from app.domain.entities.fabricacion import Fabricacion
 from app.domain.enums.estados import EstadoFabricacion
+from app.domain.validators import FiltrosOrdenes
 from app.infrastructure.database.models import FabricacionModel, SecuenciaOrdenModel
 
 
@@ -156,6 +158,64 @@ class FabricacionRepository:
         model = self.db.scalars(stmt).first()
 
         return self.to_entity(model) if model else None
+
+    @staticmethod
+    def _condiciones_listado(filtros: FiltrosOrdenes) -> list[ColumnElement[bool]]:
+        condiciones = []
+        if filtros.estado is not None:
+            condiciones.append(FabricacionModel.estado == filtros.estado)
+        if filtros.tipo is not None:
+            condiciones.append(FabricacionModel.tipo_producto == filtros.tipo)
+        if filtros.referencia is not None:
+            condiciones.append(FabricacionModel.referencia_material == filtros.referencia)
+        if filtros.desde is not None:
+            condiciones.append(FabricacionModel.created_at >= filtros.desde)
+        if filtros.hasta_exclusiva is not None:
+            condiciones.append(FabricacionModel.created_at < filtros.hasta_exclusiva)
+        if filtros.urgencia:
+            condiciones.append(FabricacionModel.estado.in_(
+                (EstadoFabricacion.REGISTRADA, EstadoFabricacion.VALIDADA)
+            ))
+        return condiciones
+
+    def referencias_para_urgencia(self, filtros: FiltrosOrdenes) -> list[str]:
+        consulta = (
+            select(FabricacionModel.referencia_material)
+            .where(*self._condiciones_listado(filtros))
+            .distinct()
+            .order_by(FabricacionModel.referencia_material)
+        )
+        # Finaliza la transaccion de lectura antes de consultar Inventario.
+        with self.db.begin():
+            return list(self.db.scalars(consulta))
+
+    def listar_resumen(
+        self, filtros: FiltrosOrdenes, offset: int, limite: int,
+        prioridad: dict[str, int] | None = None,
+    ) -> tuple[list[dict], int]:
+        condiciones = self._condiciones_listado(filtros)
+        if prioridad is not None:
+            condiciones.append(FabricacionModel.referencia_material.in_(prioridad))
+        total = self.db.scalar(
+            select(func.count()).select_from(FabricacionModel).where(*condiciones)
+        ) or 0
+        if offset >= total:
+            return [], total
+
+        consulta = select(
+            FabricacionModel.id,
+            FabricacionModel.tipo_producto.label("tipoProducto"),
+            FabricacionModel.referencia_material.label("referenciaProducto"),
+            FabricacionModel.cantidad,
+            FabricacionModel.estado,
+            FabricacionModel.created_at.label("fechaRegistro"),
+        ).where(*condiciones)
+        if prioridad is not None:
+            consulta = consulta.order_by(case(prioridad, value=FabricacionModel.referencia_material))
+        consulta = consulta.order_by(
+            FabricacionModel.created_at.desc(), FabricacionModel.id.desc(),
+        ).offset(offset).limit(limite)
+        return [dict(fila) for fila in self.db.execute(consulta).mappings()], total
 
     def list(self, offset: int, limit: int, estado: str | None = None) -> list[Fabricacion]:
         stmt = select(FabricacionModel)

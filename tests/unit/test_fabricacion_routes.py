@@ -892,16 +892,17 @@ def test_sincronizar_error_inesperado_devuelve_500(api_client):
     assert response.json() == {"detail": MSG_ERROR_500}
 
 
-def test_listar_returns_items_and_passes_filters(api_client):
+def test_listar_conserva_page_como_alias_y_delega_filtros(api_client):
     client, service = api_client
-    entities = [make_fabricacion(), make_fabricacion(estado=EstadoFabricacion.VALIDADA)]
-    service.listar.return_value = entities
+    service.listar.return_value = {"items": [], "pagina": 2, "tamano": 20, "total": 0}
 
     response = client.get("/fabricaciones?page=2&estado=Validada&modo=urgencia")
 
     assert response.status_code == 200
-    assert response.json() == [fabricacion_json(entity) for entity in entities]
-    service.listar.assert_called_once_with(2, "Validada")
+    assert response.json() == {"items": [], "pagina": 2, "tamano": 20, "total": 0}
+    service.listar.assert_awaited_once()
+    pagina, filtros = service.listar.await_args.args
+    assert pagina == 2 and filtros.estado == EstadoFabricacion.VALIDADA and filtros.urgencia
 
 
 def test_listar_rejects_page_less_than_one(api_client):

@@ -2,7 +2,7 @@ import math
 import re
 from base64 import urlsafe_b64encode
 from datetime import date, datetime, timedelta, timezone
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from uuid import UUID
 
 import httpx
@@ -11,7 +11,9 @@ from sqlalchemy.orm import Session
 from app.application.schemas.fabricacion_schema import (
     FabricacionCierre,
     FabricacionCreate,
+    FabricacionesListado,
     FabricacionUpdate,
+    OrdenListado,
 )
 from app.core.config import settings
 from app.core.exceptions import DomainError
@@ -22,6 +24,7 @@ from app.domain.validators import (
     MSG_ORDEN_NO_ENCONTRADA,
     MSG_REFERENCIA_INVALIDA,
     DatosOrden,
+    FiltrosOrdenes,
     validar_datos_cierre,
     validar_datos_registro,
     validar_formula_aprobada,
@@ -737,8 +740,42 @@ class FabricacionService:
     def obtener(self, fabricacion_id: str) -> Fabricacion:
         return self._get(fabricacion_id)
 
-    def listar(self, page: int, estado: str | None) -> list[Fabricacion]:
-        return self.repo.list((page - 1) * 20, 20, estado)
+    async def listar(self, pagina: int, filtros: FiltrosOrdenes) -> FabricacionesListado:
+        tamano = 20
+        prioridad = await self._prioridad_ordenes(filtros) if filtros.urgencia else None
+        if prioridad == {}:
+            return FabricacionesListado(items=[], pagina=pagina, tamano=tamano, total=0)
+        items, total = self.repo.listar_resumen(filtros, (pagina - 1) * tamano, tamano, prioridad)
+        return FabricacionesListado(
+            items=[OrdenListado.model_validate(item) for item in items],
+            pagina=pagina,
+            tamano=tamano,
+            total=total,
+        )
+
+    async def _prioridad_ordenes(self, filtros: FiltrosOrdenes) -> dict[str, int]:
+        existencias_por_codigo: dict[str, Decimal] = {}
+        existencias_por_referencia: dict[str, Decimal] = {}
+        for referencia in self.repo.referencias_para_urgencia(filtros):
+            codigo = settings.inventario_producto_por_referencia.get(referencia, referencia)
+            if codigo not in existencias_por_codigo:
+                try:
+                    ficha = await self._consultar_articulo(codigo, PRODUCTO_TERMINADO)
+                    existencias = Decimal(str(ficha.get("disponible")))
+                    if not existencias.is_finite() or existencias < 0:
+                        raise ValueError("Existencias inválidas")
+                except (httpx.HTTPError, InvalidOperation, TypeError, ValueError) as exc:
+                    raise DomainError(
+                        "El módulo de Inventario no está disponible por el momento", 503
+                    ) from exc
+                existencias_por_codigo[codigo] = existencias
+            existencias_por_referencia[referencia] = existencias_por_codigo[codigo]
+
+        niveles = {
+            stock: nivel
+            for nivel, stock in enumerate(sorted(set(existencias_por_referencia.values())))
+        }
+        return {referencia: niveles[stock] for referencia, stock in existencias_por_referencia.items()}
 
     def _get(self, fabricacion_id: str) -> Fabricacion:
         entity = self.repo.get(fabricacion_id)

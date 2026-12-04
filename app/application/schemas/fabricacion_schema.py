@@ -1,4 +1,4 @@
-from datetime import date, datetime
+from datetime import UTC, date, datetime, time, timedelta, timezone
 from typing import Any
 from uuid import UUID
 
@@ -14,6 +14,8 @@ from app.domain.validators import (
     MSG_CAMPOS_INMUTABLES,
     MSG_SIN_CAMBIOS,
     MSG_SIN_ESPECIFICACIONES,
+    MSG_TIPO_INVALIDO,
+    FiltrosOrdenes,
     validar_cantidad,
     validar_especificaciones,
     validar_insumos,
@@ -105,6 +107,86 @@ class FabricacionRead(BaseModel):
     sync_attempts: int
     especificaciones: dict[str, Any]
     insumos_terceros: list[dict[str, Any]]
+
+
+class ConsultaFabricaciones(BaseModel):
+    estado: str | None = None
+    tipoProducto: str | None = None
+    referenciaProducto: str | None = None
+    fechaDesde: str | None = None
+    fechaHasta: str | None = None
+    modo: str | None = None
+    pagina: int | None = Field(default=None, ge=1)
+    page: int | None = Field(default=None, ge=1)
+
+    @staticmethod
+    def _fecha(valor: str | None, campo: str) -> date | None:
+        if not valor:
+            return None
+        try:
+            fecha = date.fromisoformat(valor)
+            if fecha.isoformat() == valor:
+                return fecha
+        except ValueError:
+            pass
+        raise DomainError(f"{campo} debe ser una fecha válida (AAAA-MM-DD)", 422)
+
+    def validar_filtros(self, utc_offset_hours: int) -> tuple[int, FiltrosOrdenes]:
+        try:
+            estado = EstadoFabricacion(self.estado) if self.estado else None
+        except ValueError as exc:
+            raise DomainError("El estado no es válido", 422) from exc
+        try:
+            tipo = TipoProducto(self.tipoProducto) if self.tipoProducto else None
+        except ValueError as exc:
+            raise DomainError(MSG_TIPO_INVALIDO, 422) from exc
+        desde = self._fecha(self.fechaDesde, "fechaDesde")
+        hasta = self._fecha(self.fechaHasta, "fechaHasta")
+        if desde and hasta and desde > hasta:
+            raise DomainError("La fecha de inicio no puede ser posterior a la fecha de fin", 422)
+        if self.modo not in (None, "", "urgencia"):
+            raise DomainError("El modo no es válido", 422)
+        if self.pagina is not None and self.page is not None and self.pagina != self.page:
+            raise DomainError("pagina y page deben indicar la misma página", 422)
+
+        zona = timezone(timedelta(hours=utc_offset_hours))
+        inicio = (
+            datetime.combine(desde, time.min, zona).astimezone(UTC)
+            if desde and (desde > date.min or utc_offset_hours <= 0) else None
+        )
+        fin = (
+            datetime.combine(hasta + timedelta(days=1), time.min, zona).astimezone(UTC)
+            if hasta and hasta < date.max else None
+        )
+        return self.pagina or self.page or 1, FiltrosOrdenes(
+            estado=estado,
+            tipo=tipo,
+            referencia=(self.referenciaProducto or "").strip() or None,
+            desde=inicio,
+            hasta_exclusiva=fin,
+            urgencia=self.modo == "urgencia",
+        )
+
+
+class OrdenListado(BaseModel):
+    id: str
+    tipoProducto: TipoProducto
+    referenciaProducto: str
+    cantidad: int
+    estado: EstadoFabricacion
+    fechaRegistro: datetime
+
+    @field_validator("fechaRegistro")
+    @classmethod
+    def fecha_utc(cls, fecha: datetime) -> datetime:
+        return fecha.replace(tzinfo=UTC) if fecha.tzinfo is None else fecha.astimezone(UTC)
+
+
+class FabricacionesListado(BaseModel):
+    items: list[OrdenListado]
+    pagina: int
+    tamano: int
+    total: int
 
 
 class FabricacionCierre(BaseModel):

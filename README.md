@@ -98,7 +98,7 @@ El claim `sub` identifica al usuario. Al registrar una orden, un `FABRICANTE` qu
 - `GET /fabricaciones/{id}/formula`
 - `POST /fabricaciones/{id}/cierre`
 - `POST /fabricaciones/{id}/sincronizacion`
-- `GET /fabricaciones?page=1`
+- `GET /fabricaciones?pagina=1&estado=&tipoProducto=&referenciaProducto=&fechaDesde=&fechaHasta=&modo=urgencia`
 - `GET /fabricaciones/{id}`
 - `POST /fabricaciones/desde-notificacion` (requiere JWT con rol `GERENTE_FABRICACION`; cuerpo `{"notificacionId":"<uuid>"}`)
 - `POST /notificaciones/callbacks` (recibe webhook firmado de Notificaciones)
@@ -117,7 +117,8 @@ La modificación de órdenes acepta cantidad, especificaciones técnicas, insumo
 
 - No se envía una cabecera `Idempotency-Key`: el contrato disponible no la define.
 - La cola persistente no está implementada. La consulta de fórmula es asíncrona a nivel HTTP, pero no utiliza un broker ni un worker durable.
-- `modo=urgencia` aún no ordena por existencia física de producto terminado: requiere el contrato correspondiente de Inventario.
+- El listado devuelve `items`, `pagina`, `tamano` y `total` en ambos modos. `page` se conserva como alias de `pagina`; los consumidores de la antigua lista plana deben leer `items`. Los filtros se combinan y las fechas AAAA-MM-DD abarcan días completos de la zona de negocio. Si se indican ambos parámetros de página, deben coincidir.
+- `modo=urgencia` pagina después de ordenar las órdenes Registradas y Validadas por existencias del producto terminado. Usa un código confirmado en `GET /inventario/articulos/{codigo}`: si la referencia de Fabricación no es ese código, configura su mapeo en `INVENTARIO_PRODUCTO_POR_REFERENCIA`. Cuando no se puede verificar un producto, la consulta por urgencia devuelve 503. En mock las existencias son uniformes; en ambos modos los empates se ordenan por fecha de registro descendente.
 - La integración real debe validarse contra los OpenAPI de los tres servicios.
 - El bootstrap crea tablas automáticamente para facilitar la ejecución inicial. En entornos administrados se deben ejecutar migraciones Alembic; la migración `20261130_ensure_fabricaciones_table` crea la tabla principal si aún no existe.
 - Los callbacks HTTPS deben terminar en una infraestructura TLS confiable; la API Key es una autenticación básica y debe rotarse.

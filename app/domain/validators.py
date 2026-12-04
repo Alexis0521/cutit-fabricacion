@@ -1,10 +1,10 @@
 import re
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import date, datetime
 from typing import Any
 
 from app.core.exceptions import DomainError
-from app.domain.enums.estados import EstadoFormula, TipoProducto
+from app.domain.enums.estados import EstadoFabricacion, EstadoFormula, TipoProducto
 
 MAX_OBSERVACIONES = 250
 
@@ -206,3 +206,12 @@ def validar_datos_cierre(
     if fecha > hoy:
         raise DomainError(MSG_FECHA_CIERRE_FUTURA, 422)
     return DatosCierre(cantidad_producida=cantidad_producida, fecha_cierre=fecha)
+
+@dataclass(frozen=True)
+class FiltrosOrdenes:
+    estado: EstadoFabricacion | None
+    tipo: TipoProducto | None
+    referencia: str | None
+    desde: datetime | None
+    hasta_exclusiva: datetime | None
+    urgencia: bool

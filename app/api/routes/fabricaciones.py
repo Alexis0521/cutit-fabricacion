@@ -6,8 +6,10 @@ from fastapi.responses import JSONResponse
 from app.api.dependencies import get_fabricacion_service
 from app.application.schemas.fabricacion_schema import (
     CierreResult,
+    ConsultaFabricaciones,
     FabricacionCierre,
     FabricacionCreate,
+    FabricacionesListado,
     FabricacionRead,
     FabricacionRegistrada,
     FabricacionUpdate,
@@ -18,6 +20,7 @@ from app.application.schemas.fabricacion_schema import (
     ValidacionResult,
 )
 from app.application.services.fabricacion_service import FabricacionService
+from app.core.config import settings
 from app.core.exceptions import DomainError
 from app.core.security import require_roles
 from app.domain.entities.fabricacion import Fabricacion
@@ -245,13 +248,19 @@ async def sincronizar(
     )
 
 
-@router.get("", response_model=list[FabricacionRead])
-async def listar(page: int = Query(default=1, ge=1), estado: str | None = None,
-                 modo: str | None = None,
-                 service: FabricacionService = Depends(get_fabricacion_service),
-                 _: dict = Depends(require_roles("FABRICANTE", "GERENTE_FABRICACION", "ENCARGADO_ENSAMBLAJE"))) -> list[Fabricacion]:
-    # modo=urgencia se deja como listado normal hasta disponer del contrato de existencias de producto terminado.
-    return service.listar(page, estado)
+@router.get("", response_model=FabricacionesListado)
+async def listar(
+    consulta: Annotated[ConsultaFabricaciones, Query()],
+    service: FabricacionService = Depends(get_fabricacion_service),
+    _: dict = Depends(require_roles("FABRICANTE", "GERENTE_FABRICACION")),
+) -> FabricacionesListado:
+    try:
+        pagina, filtros = consulta.validar_filtros(settings.utc_offset_hours)
+        return await service.listar(pagina, filtros)
+    except DomainError:
+        raise
+    except Exception as exc:
+        raise DomainError(MSG_ERROR_INESPERADO, 500) from exc
 
 
 @router.get("/{fabricacion_id}", response_model=FabricacionRead)
