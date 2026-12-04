@@ -1,13 +1,23 @@
 from unittest.mock import AsyncMock, Mock
-from uuid import uuid4
+from uuid import UUID
 
 import httpx
 import pytest
+from fastapi.testclient import TestClient
+from sqlalchemy import create_engine
+from sqlalchemy.orm import Session
+from sqlalchemy.pool import StaticPool
 
 from app.application.services.fabricacion_service import FabricacionService
 from app.core.config import settings
 from app.core.exceptions import DomainError
+from app.core.security import current_user
 from app.domain.entities.fabricacion import Fabricacion
+from app.domain.enums.estados import EstadoFabricacion, TipoProducto
+from app.infrastructure.database.connection import Base, get_db
+from app.infrastructure.external.notificaciones_client import NOTIFICACION_STOCK_MOCK
+from app.infrastructure.repositories.fabricacion_repository import FabricacionRepository
+from app.main import app
 
 
 @pytest.fixture
@@ -16,457 +26,180 @@ def anyio_backend() -> str:
 
 
 @pytest.fixture
-def service():
+def service(monkeypatch):
+    monkeypatch.setattr(settings, "external_mode", "http")
     instance = FabricacionService(Mock())
-    instance.notificaciones = Mock()
-    instance.notificaciones.obtener_estado = AsyncMock()
+    instance.notificaciones.obtener_estado = AsyncMock(return_value=NOTIFICACION_STOCK_MOCK)
+    instance.inventario.consultar_disponibilidad = AsyncMock(
+        return_value={"disponible": 2, "tipo": "PRODUCTO_TERMINADO"}
+    )
+    instance.repo.save = Mock()
+    instance.repo.verificar_notificacion_no_registrada = Mock()
     return instance
 
 
 @pytest.mark.anyio
-async def test_notificacion_de_stock_actual_no_aporta_datos_suficientes(service):
-    notification_id = uuid4()
-    service.repo.save = Mock()
-    service.notificaciones.obtener_estado.return_value = {
-        "id": str(notification_id),
-        "tipo": "STOCK_BAJO_PRODUCTO",
-        "datos": {
-            "productoId": "CAD-1",
-            "nombre": "Cadena",
-            "stockActual": 2,
-            "stockMinimo": 10,
-        },
-    }
-
+@pytest.mark.parametrize("referencias", [{}, {"CAD-1": "PT-00001"},
+                                       {"CAD-1": "PT-00001", "CAD-2": "PT-00001"}])
+async def test_http_no_deduce_datos_de_planificacion(service, monkeypatch, referencias):
+    monkeypatch.setattr(settings, "inventario_producto_por_referencia", referencias)
     with pytest.raises(DomainError) as error:
-        await service.registrar_desde_notificacion(notification_id)
+        await service.registrar_desde_notificacion(NOTIFICACION_STOCK_MOCK.id)
 
     assert error.value.status_code == 422
-    assert error.value.message == (
-        "No fue posible obtener los datos de la orden desde la notificación"
-    )
-    assert error.value.extra["datosDisponibles"] == [
-        "nombre",
-        "productoId",
-        "stockActual",
-        "stockMinimo",
-    ]
+    requeridos = error.value.extra["datosRequeridos"]
+    assert requeridos[:3] == ["tipoProducto", "cantidad", "especificaciones"]
+    assert ("referenciaProducto" in requeridos) == (len(referencias) != 1)
+    service.inventario.consultar_disponibilidad.assert_awaited_once_with("PT-00001")
     service.repo.save.assert_not_called()
 
 
 @pytest.mark.anyio
-async def test_rechaza_notificacion_que_no_es_de_producto_con_stock_bajo(service):
-    notification_id = uuid4()
-    service.notificaciones.obtener_estado.return_value = {
-        "id": str(notification_id),
-        "tipo": "CONDICION_URGENTE",
-        "datos": {},
-    }
-
-    with pytest.raises(DomainError) as error:
-        await service.registrar_desde_notificacion(notification_id)
-
-    assert error.value.status_code == 422
-    assert error.value.message == (
-        "La notificación no corresponde a una alerta de bajo stock de producto"
+@pytest.mark.parametrize(("cambios", "status"), [
+    (None, 404), ({"tipo": "CONDICION_URGENTE"}, 422), ({"stockActual": None}, 422),
+])
+async def test_valida_notificacion_antes_de_consultar_inventario(service, cambios, status):
+    service.notificaciones.obtener_estado.return_value = (
+        NOTIFICACION_STOCK_MOCK.model_copy(update=cambios) if cambios is not None else None
     )
+    with pytest.raises(DomainError) as error:
+        await service.registrar_desde_notificacion(NOTIFICACION_STOCK_MOCK.id)
+    assert error.value.status_code == status
+    service.inventario.consultar_disponibilidad.assert_not_awaited()
+    service.repo.save.assert_not_called()
 
 
 @pytest.mark.anyio
-async def test_traduce_notificacion_inexistente(service):
-    notification_id = uuid4()
-    request = httpx.Request("GET", "https://notifications/notificaciones/estado/id")
-    response = httpx.Response(404, json={"mensaje": "Notificación no encontrada"}, request=request)
-    service.notificaciones.obtener_estado.side_effect = httpx.HTTPStatusError(
-        "Not found",
-        request=request,
-        response=response,
-    )
-
+async def test_fallo_del_listado_es_503_y_no_un_uuid_inexistente(service):
+    service.notificaciones.obtener_estado.side_effect = httpx.ConnectError("sin conexion")
     with pytest.raises(DomainError) as error:
-        await service.registrar_desde_notificacion(notification_id)
-
-    assert error.value.status_code == 404
-    assert error.value.message == "Notificación no encontrada"
-
-
-@pytest.mark.anyio
-async def test_404_sin_contrato_de_notificacion_se_traduce_a_servicio_no_disponible(
-    service,
-):
-    notification_id = uuid4()
-    request = httpx.Request("GET", "https://notifications/notificaciones/estado/id")
-    response = httpx.Response(404, json={"detail": "Not Found"}, request=request)
-    service.notificaciones.obtener_estado.side_effect = httpx.HTTPStatusError(
-        "Not found",
-        request=request,
-        response=response,
-    )
-
-    with pytest.raises(DomainError) as error:
-        await service.registrar_desde_notificacion(notification_id)
-
+        await service.registrar_desde_notificacion(NOTIFICACION_STOCK_MOCK.id)
     assert error.value.status_code == 503
-    assert error.value.message == (
-        "El módulo de Notificaciones no está disponible por el momento"
-    )
-
-
-@pytest.mark.anyio
-async def test_error_de_comunicacion_con_notificaciones_se_traduce_a_503(service):
-    notification_id = uuid4()
-    service.notificaciones.obtener_estado.side_effect = httpx.ConnectError(
-        "connection failed"
-    )
-
-    with pytest.raises(DomainError) as error:
-        await service.registrar_desde_notificacion(notification_id)
-
-    assert error.value.status_code == 503
-    assert error.value.message == (
-        "El módulo de Notificaciones no está disponible por el momento"
-    )
-
-
-@pytest.fixture
-def notificacion_completa(service, monkeypatch):
-    monkeypatch.setattr(settings, "external_mode", "mock")
-
-    notification_id = uuid4()
-
-    service.notificaciones.obtener_estado.return_value = {
-        "id": str(notification_id),
-        "tipo": "STOCK_BAJO_PRODUCTO",
-        "datos": {
-            "productoId": "CAD-1",
-            "nombre": "Cadena diamantada",
-            "stockActual": 2,
-            "stockMinimo": 10,
-            "tipoProducto": "Cadena",
-            "referenciaProducto": "CAD-1",
-            "cantidad": 8,
-            "especificaciones": {
-                "paso": "3/8",
-                "calibre": "0.050",
-            },
-        },
-    }
-
-    service.materiales = Mock()
-
-    service.materiales.obtener_material = AsyncMock(
-        return_value={"id": "CAD-1", "estado": "ACTIVO"}
-    )
-
-    service.materiales.obtener_formula = AsyncMock(
-        return_value={"estado": "APROBADA", "version": "1"}
-    )
-
-    service.repo = Mock()
-
-    service.repo.buscar_orden_que_cubre_demanda.return_value = None
-
-    def guardar(entity):
-        entity.id = "ORD-000001"
-        return entity
-
-    service.repo.save.side_effect = guardar
-
-    service.notificaciones.marcar_como_leida = AsyncMock(
-        return_value={
-            "mensaje": "Notificación marcada como leída"
-        }
-    )
-
-    return notification_id
-
-
-@pytest.mark.anyio
-async def test_hu09_registra_orden_y_marca_notificacion(
-    service,
-    notificacion_completa,
-):
-    resultado = await service.registrar_desde_notificacion(
-        notificacion_completa
-    )
-
-    assert isinstance(resultado, Fabricacion)
-    assert resultado.id == "ORD-000001"
-    assert resultado.cantidad == 8
-    assert resultado.referencia_material == "CAD-1"
-    assert resultado.tipo_producto.value == "Cadena"
-    assert resultado.estado.value == "Registrada"
-    assert resultado.especificaciones == {
-        "paso": "3/8",
-        "calibre": "0.050",
-    }
-
-    service.repo.save.assert_called_once()
-
-    service.repo.buscar_orden_que_cubre_demanda.assert_called_once_with(
-        "CAD-1", 8
-    )
-
-    service.notificaciones.marcar_como_leida.assert_awaited_once_with(
-        str(notificacion_completa)
-    )
+    service.repo.save.assert_not_called()
 
 
 @pytest.mark.anyio
 @pytest.mark.parametrize(
-    "estado",
-    [
-        "BORRADOR",
-        "EVALUANDO_PATENTE",
-        "RECHAZADA_POR_INFRACCION",
-        "DESCONTINUADA",
-        None,
-    ],
+    "estado", ["BORRADOR", "EVALUANDO_PATENTE", "RECHAZADA_POR_INFRACCION", "DESCONTINUADA", None],
 )
-async def test_hu09_rechaza_formula_no_aprobada(
-    service,
-    notificacion_completa,
-    estado,
-):
-    service.materiales.obtener_formula.return_value = {
-        "estado": estado
-    }
-
+async def test_mock_rechaza_formula_no_aprobada(monkeypatch, estado):
+    monkeypatch.setattr(settings, "external_mode", "mock")
+    service = FabricacionService(Mock())
+    service.materiales.obtener_formula = AsyncMock(return_value={"estado": estado})
+    service.repo.save = Mock()
+    service.repo.verificar_notificacion_no_registrada = Mock()
     with pytest.raises(DomainError) as error:
-        await service.registrar_desde_notificacion(
-            notificacion_completa
-        )
-
+        await service.registrar_desde_notificacion(NOTIFICACION_STOCK_MOCK.id)
     assert error.value.status_code == 422
     assert error.value.extra["campo"] == "formula"
-
     service.repo.save.assert_not_called()
-    service.notificaciones.marcar_como_leida.assert_not_awaited()
 
+
+@pytest.mark.anyio
+async def test_mock_uuid_desconocido_es_404(monkeypatch):
+    monkeypatch.setattr(settings, "external_mode", "mock")
+    service = FabricacionService(Mock())
+    service.repo.verificar_notificacion_no_registrada = Mock()
+    with pytest.raises(DomainError) as error:
+        await service.registrar_desde_notificacion(UUID(int=1))
+    assert error.value.status_code == 404
+
+
+def test_swagger_mock_registra_y_una_segunda_llamada_detecta_demanda_cubierta(monkeypatch):
+    monkeypatch.setattr(settings, "external_mode", "mock")
+    engine = create_engine(
+        "sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool,
+    )
+    Base.metadata.create_all(engine)
+
+    def db_local():
+        with Session(engine) as session:
+            yield session
+
+    monkeypatch.setitem(app.dependency_overrides, get_db, db_local)
+    monkeypatch.setitem(
+        app.dependency_overrides, current_user, lambda: {"role": "GERENTE_FABRICACION"},
+    )
+    payload = {"notificacionId": str(NOTIFICACION_STOCK_MOCK.id)}
+    try:
+        client = TestClient(app)
+        primera = client.post("/fabricaciones/desde-notificacion", json=payload)
+        assert primera.status_code == 201
+        assert primera.json()["estado"] == "Registrada"
+        orden_id = primera.json()["id"]
+        segunda = client.post("/fabricaciones/desde-notificacion", json=payload)
+        assert segunda.status_code == 409
+        assert segunda.json()["ordenId"] == orden_id
+        assert segunda.json()["puedeMarcarComoAtendida"] is False
+        with Session(engine) as session:
+            repo = FabricacionRepository(session)
+            orden = repo.get(orden_id)
+            assert orden is not None
+            assert orden.cantidad == 8
+            assert orden.referencia_material == "CAD-1"
+            assert orden.notificacion_origen_id == str(NOTIFICACION_STOCK_MOCK.id)
+            orden.estado = EstadoFabricacion.CERRADA
+            repo.save(orden)
+            with pytest.raises(DomainError) as duplicado:
+                repo.save(Fabricacion(
+                    referencia_material="CAD-1", tipo_producto=TipoProducto.CADENA, cantidad=8,
+                    notificacion_origen_id=str(NOTIFICACION_STOCK_MOCK.id),
+                ))
+            assert duplicado.value.status_code == 409
+        assert client.post("/fabricaciones/desde-notificacion", json=payload).status_code == 409
+    finally:
+        engine.dispose()
 
 @pytest.mark.anyio
 @pytest.mark.parametrize(
     ("metodo", "campo"),
-    [
-        ("obtener_material", "referenciaProducto"),
-        ("obtener_formula", "formula"),
-    ],
+    [("obtener_material", "referenciaProducto"), ("obtener_formula", "formula")],
 )
-async def test_hu09_rechaza_recurso_inexistente(
-    service,
-    notificacion_completa,
-    metodo,
-    campo,
-):
-    request = httpx.Request(
-        "GET",
-        "https://materiales.example.com/recurso",
+@pytest.mark.parametrize("indisponible", [False, True])
+async def test_mock_conserva_errores_de_materiales(monkeypatch, metodo, campo, indisponible):
+    monkeypatch.setattr(settings, "external_mode", "mock")
+    service = FabricacionService(Mock())
+    service.repo.verificar_notificacion_no_registrada = Mock()
+    service.repo.save = Mock()
+    request = httpx.Request("GET", "http://materiales/consulta")
+    fallo = (
+        httpx.ConnectError("Servicio no disponible", request=request)
+        if indisponible else
+        httpx.HTTPStatusError("Recurso ausente", request=request,
+                              response=httpx.Response(404, request=request))
     )
-
-    response = httpx.Response(404, request=request)
-
-    getattr(service.materiales, metodo).side_effect = (
-        httpx.HTTPStatusError(
-            "Not found",
-            request=request,
-            response=response,
-        )
-    )
-
+    setattr(service.materiales, metodo, AsyncMock(side_effect=fallo))
     with pytest.raises(DomainError) as error:
-        await service.registrar_desde_notificacion(
-            notificacion_completa
-        )
-
-    assert error.value.status_code == 422
-    assert error.value.extra["campo"] == campo
-
+        await service.registrar_desde_notificacion(NOTIFICACION_STOCK_MOCK.id)
+    assert error.value.status_code == (503 if indisponible else 422)
+    if not indisponible:
+        assert error.value.extra["campo"] == campo
     service.repo.save.assert_not_called()
-    service.notificaciones.marcar_como_leida.assert_not_awaited()
 
 
 @pytest.mark.anyio
-async def test_hu09_no_registra_orden_duplicada(
-    service,
-    notificacion_completa,
-):
-    orden_existente = Mock()
-    orden_existente.id = "ORD-000099"
-
-    service.repo.buscar_orden_que_cubre_demanda.return_value = (
-        orden_existente
+@pytest.mark.parametrize("status", [401, 404, 500, 503])
+async def test_error_http_del_listado_no_equivale_a_notificacion_ausente(service, status):
+    request = httpx.Request("GET", "http://notificaciones/notificaciones/estado")
+    service.notificaciones.obtener_estado.side_effect = httpx.HTTPStatusError(
+        "Fallo del listado", request=request, response=httpx.Response(status, request=request),
     )
-
     with pytest.raises(DomainError) as error:
-        await service.registrar_desde_notificacion(
-            notificacion_completa
-        )
+        await service.registrar_desde_notificacion(NOTIFICACION_STOCK_MOCK.id)
+    assert error.value.status_code == 503
+    service.repo.save.assert_not_called()
 
+
+@pytest.mark.anyio
+async def test_mock_no_duplica_demanda_cubierta_por_otra_orden(monkeypatch):
+    monkeypatch.setattr(settings, "external_mode", "mock")
+    service = FabricacionService(Mock())
+    service.repo.verificar_notificacion_no_registrada = Mock()
+    service.repo.buscar_orden_que_cubre_demanda = Mock(return_value=Mock(id="ORD-000100"))
+    service.repo.save = Mock()
+    with pytest.raises(DomainError) as error:
+        await service.registrar_desde_notificacion(NOTIFICACION_STOCK_MOCK.id)
     assert error.value.status_code == 409
-
-    assert error.value.message == (
-        "Ya existe una orden en curso que cubre la demanda de este producto"
-    )
-
-    assert error.value.extra["ordenId"] == "ORD-000099"
-    assert error.value.extra["puedeMarcarComoAtendida"] is True
-
-    service.repo.save.assert_not_called()
-    service.notificaciones.marcar_como_leida.assert_not_awaited()
-
-
-@pytest.mark.anyio
-@pytest.mark.parametrize(
-    "metodo",
-    ["obtener_material", "obtener_formula"],
-)
-async def test_hu09_materiales_no_disponible(
-    service,
-    notificacion_completa,
-    metodo,
-):
-    getattr(service.materiales, metodo).side_effect = (
-        httpx.ConnectError("Servicio no disponible")
-    )
-
-    with pytest.raises(DomainError) as error:
-        await service.registrar_desde_notificacion(
-            notificacion_completa
-        )
-
-    assert error.value.status_code == 503
-
-    service.repo.save.assert_not_called()
-    service.notificaciones.marcar_como_leida.assert_not_awaited()
-
-
-@pytest.mark.anyio
-async def test_hu09_falla_al_marcar_notificacion(
-    service,
-    notificacion_completa,
-):
-    service.notificaciones.marcar_como_leida.side_effect = (
-        httpx.ConnectError("Servicio no disponible")
-    )
-
-    with pytest.raises(DomainError) as error:
-        await service.registrar_desde_notificacion(
-            notificacion_completa
-        )
-
-    assert error.value.status_code == 503
-    assert error.value.extra["ordenId"] == "ORD-000001"
-    assert error.value.extra["ordenRegistrada"] is True
-    assert error.value.extra["notificacionAtendida"] is False
-
-    service.repo.save.assert_called_once()
-
-
-@pytest.mark.anyio
-@pytest.mark.parametrize(
-    ("campo", "valor"),
-    [
-        ("tipoProducto", "Motosierra"),
-        ("tipoProducto", None),
-        ("referenciaProducto", ""),
-        ("referenciaProducto", None),
-        ("cantidad", 0),
-        ("cantidad", -5),
-        ("cantidad", 2.5),
-        ("cantidad", True),
-        ("cantidad", "8"),
-        ("especificaciones", {}),
-        ("especificaciones", None),
-    ],
-)
-async def test_hu09_rechaza_datos_invalidos(
-    service,
-    notificacion_completa,
-    campo,
-    valor,
-):
-    datos = service.notificaciones.obtener_estado.return_value["datos"]
-    datos[campo] = valor
-
-    with pytest.raises(DomainError) as error:
-        await service.registrar_desde_notificacion(
-            notificacion_completa
-        )
-
-    assert error.value.status_code == 422
-    assert error.value.message == (
-        "No fue posible obtener los datos de la orden desde la notificación"
-    )
-
-    service.repo.save.assert_not_called()
-    service.notificaciones.marcar_como_leida.assert_not_awaited()
-
-
-@pytest.mark.anyio
-async def test_hu09_marcar_notificacion_atendida(
-    service,
-    notificacion_completa,
-):
-    orden = Mock()
-    orden.id = "ORD-000099"
-
-    service.repo.buscar_orden_que_cubre_demanda.return_value = orden
-
-    resultado = await service.marcar_notificacion_atendida(
-        notificacion_completa
-    )
-
-    assert resultado["ordenId"] == "ORD-000099"
-    assert resultado["notificacionAtendida"] is True
-    assert resultado["notificacionId"] == str(notificacion_completa)
-
-    service.repo.buscar_orden_que_cubre_demanda.assert_called_once_with(
-        "CAD-1", 8
-    )
-
-    service.notificaciones.marcar_como_leida.assert_awaited_once_with(
-        str(notificacion_completa)
-    )
-
-    service.repo.save.assert_not_called()
-
-
-@pytest.mark.anyio
-async def test_hu09_no_atender_sin_orden_que_cubra_demanda(
-    service,
-    notificacion_completa,
-):
-    service.repo.buscar_orden_que_cubre_demanda.return_value = None
-
-    with pytest.raises(DomainError) as error:
-        await service.marcar_notificacion_atendida(
-            notificacion_completa
-        )
-
-    assert error.value.status_code == 409
-
-    service.notificaciones.marcar_como_leida.assert_not_awaited()
-    service.repo.save.assert_not_called()
-
-
-@pytest.mark.anyio
-async def test_hu09_error_al_atender_manualmente(
-    service,
-    notificacion_completa,
-):
-    service.repo.buscar_orden_que_cubre_demanda.return_value = Mock(
-        id="ORD-000099"
-    )
-
-    service.notificaciones.marcar_como_leida.side_effect = (
-        httpx.ConnectError("Servicio no disponible")
-    )
-
-    with pytest.raises(DomainError) as error:
-        await service.marcar_notificacion_atendida(
-            notificacion_completa
-        )
-
-    assert error.value.status_code == 503
-
+    assert error.value.extra["ordenId"] == "ORD-000100"
+    service.repo.buscar_orden_que_cubre_demanda.assert_called_once_with("CAD-1", 8)
     service.repo.save.assert_not_called()

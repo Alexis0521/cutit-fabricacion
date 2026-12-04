@@ -15,7 +15,10 @@ services:
 
   api:
     build: .
-    image: alexis2105/cutit-fabricacion:${IMAGE_TAG:-latest}
+    image: alexis2105/cutit-fabricacion:${IMAGE_TAG:?Set IMAGE_TAG to the deployed SHA (latest only for local use)}
+    # El pipeline vacia esta marca antes de migrar y solo la restaura al confirmar el SHA.
+    labels:
+      com.cutit.deployment-ready: "${DEPLOYMENT_READY:?Deployment unconfirmed. Check the deployment before recreating the API}"
     env_file: .env
     environment:
       DATABASE_URL: ${DATABASE_URL:?Set DATABASE_URL}
@@ -24,6 +27,16 @@ services:
         condition: service_healthy
     ports:
       - "${API_PORT:?Set API_PORT}:${API_PORT:?Set API_PORT}"
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import os, urllib.request; urllib.request.urlopen('http://127.0.0.1:' + os.environ['API_PORT'] + '/health', timeout=3).close()"
+      interval: 5s
+      timeout: 5s
+      start_period: 10s
+      retries: 5
 
 volumes:
   postgres_data:

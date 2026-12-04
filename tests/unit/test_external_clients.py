@@ -2,6 +2,7 @@ import json
 import os
 from datetime import date
 from decimal import Decimal
+from uuid import UUID
 
 import httpx
 import pytest
@@ -10,7 +11,10 @@ from pydantic import SecretStr
 from app.core.config import settings
 from app.infrastructure.external.inventario_client import InventarioClient
 from app.infrastructure.external.materiales_client import MaterialesClient
-from app.infrastructure.external.notificaciones_client import NotificacionesClient
+from app.infrastructure.external.notificaciones_client import (
+    NOTIFICACION_STOCK_MOCK,
+    NotificacionesClient,
+)
 
 
 @pytest.fixture
@@ -282,38 +286,53 @@ async def test_notificaciones_retorna_respuesta_de_alerta_ya_activa(
 
 
 @pytest.mark.anyio
-async def test_notificaciones_consulta_estado_por_id_con_api_key(
-    install_http_handler,
-    monkeypatch,
+@pytest.mark.parametrize("tipo_objetivo", ["STOCK_BAJO_PRODUCTO", "CONDICION_URGENTE", None])
+async def test_notificaciones_busca_uuid_exacto_por_paginas(
+    install_http_handler, monkeypatch, tipo_objetivo,
 ):
-    captured = []
-    notification_id = "0b6f1c7e-5f4e-4d62-9c1a-3f6d0f2f9a11"
-    expected = {
-        "id": notification_id,
-        "tipo": "STOCK_BAJO_PRODUCTO",
-        "datos": {"productoId": "CAD-1", "stockActual": 2, "stockMinimo": 10},
-    }
-    install_http_handler(
-        lambda request: captured.append(request) or httpx.Response(200, json=expected)
-    )
-    monkeypatch.setattr(
-        settings,
-        "notificaciones_api_key",
-        SecretStr("fabricacion-api-key"),
-    )
-    monkeypatch.setattr(
-        settings,
-        "notificaciones_base_url",
-        "https://3-147-227-180.sslip.io/",
-    )
+    monkeypatch.setattr(settings, "notificaciones_api_key", SecretStr("fabricacion-api-key"))
+    objetivo = NOTIFICACION_STOCK_MOCK
+    otro = {**objetivo.model_dump(mode="json"), "id": str(UUID(int=1))}
+    peticiones = []
 
-    response = await NotificacionesClient().obtener_estado(notification_id)
+    def responder(request):
+        assert request.method == "GET"
+        assert request.url.path == "/notificaciones/estado"
+        assert request.headers["X-API-Key"] == "fabricacion-api-key"
+        assert request.url.params["tamano"] == "100"
+        pagina = int(request.url.params["pagina"])
+        filtro = request.url.params.get("tipo")
+        peticiones.append((pagina, filtro))
+        items = [otro]
+        if pagina == 2 and tipo_objetivo and filtro in (None, tipo_objetivo):
+            items = [{**objetivo.model_dump(mode="json"), "tipo": tipo_objetivo}]
+        return httpx.Response(200, json={
+            "items": items, "pagina": pagina, "tamano": 100, "totalPaginas": 2, "total": 101,
+        })
 
-    request = captured[0]
-    assert request.method == "GET"
-    assert request.url.path == f"/notificaciones/estado/{notification_id}"
-    assert request.headers["X-API-Key"] == "fabricacion-api-key"
-    assert response == expected
+    install_http_handler(responder)
+    encontrado = await NotificacionesClient().obtener_estado(objetivo.id)
+
+    assert peticiones[:2] == [(1, "STOCK_BAJO_PRODUCTO"), (2, "STOCK_BAJO_PRODUCTO")]
+    if tipo_objetivo == "STOCK_BAJO_PRODUCTO":
+        assert len(peticiones) == 2
+    else:
+        assert peticiones[2:] == [(1, None), (2, None)]
+    if tipo_objetivo is None:
+        assert encontrado is None
+    else:
+        assert encontrado.id == objetivo.id
+        assert encontrado.tipo == tipo_objetivo
+
+
+@pytest.mark.anyio
+async def test_notificaciones_rechaza_pagina_invalida(install_http_handler, monkeypatch):
+    monkeypatch.setattr(settings, "notificaciones_api_key", SecretStr("fabricacion-api-key"))
+    install_http_handler(lambda _: httpx.Response(200, json={
+        "items": [], "pagina": 2, "tamano": 100, "totalPaginas": 3, "total": 201,
+    }))
+    with pytest.raises(ValueError, match="inesperada"):
+        await NotificacionesClient().obtener_estado(UUID(int=1))
 
 
 @pytest.mark.anyio
@@ -437,97 +456,3 @@ async def test_notificaciones_expone_error_de_conexion(install_http_handler, mon
 
     with pytest.raises(httpx.ConnectError):
         await NotificacionesClient().notificar("COND-01", "Condición urgente")
-
-
-@pytest.mark.anyio
-async def test_notificaciones_marca_como_leida(
-    install_http_handler,
-    monkeypatch,
-):
-    captured = []
-    notification_id = "0b6f1c7e-5f4e-4d62-9c1a-3f6d0f2f9a11"
-
-    expected = {
-        "mensaje": "Notificación marcada como leída"
-    }
-
-    install_http_handler(
-        lambda request: captured.append(request)
-        or httpx.Response(200, json=expected)
-    )
-
-    monkeypatch.setattr(
-        settings,
-        "notificaciones_api_key",
-        SecretStr("fabricacion-api-key"),
-    )
-
-    response = await NotificacionesClient().marcar_como_leida(
-        notification_id
-    )
-
-    request = captured[0]
-
-    assert request.method == "PATCH"
-    assert request.url.path == (
-        f"/notificaciones/estado/{notification_id}/leida"
-    )
-    assert request.headers["X-API-Key"] == "fabricacion-api-key"
-    assert response == expected
-
-
-@pytest.mark.anyio
-@pytest.mark.parametrize("status_code", [401, 403, 404, 500, 503])
-async def test_marcar_como_leida_expone_error_http(
-    install_http_handler,
-    monkeypatch,
-    status_code,
-):
-    install_http_handler(
-        lambda request: httpx.Response(status_code)
-    )
-
-    monkeypatch.setattr(
-        settings,
-        "notificaciones_api_key",
-        SecretStr("fabricacion-api-key"),
-    )
-
-    with pytest.raises(httpx.HTTPStatusError) as error:
-        await NotificacionesClient().marcar_como_leida(
-            "notification-id"
-        )
-
-    assert error.value.response.status_code == status_code
-
-
-@pytest.mark.anyio
-async def test_marcar_como_leida_en_modo_mock(monkeypatch):
-    monkeypatch.setattr(settings, "external_mode", "mock")
-
-    result = await NotificacionesClient().marcar_como_leida(
-        "notification-id"
-    )
-
-    assert result is None
-
-
-@pytest.mark.anyio
-async def test_marcar_como_leida_rechaza_respuesta_invalida(
-    install_http_handler,
-    monkeypatch,
-):
-    install_http_handler(
-        lambda request: httpx.Response(200, json=[])
-    )
-
-    monkeypatch.setattr(
-        settings,
-        "notificaciones_api_key",
-        SecretStr("fabricacion-api-key"),
-    )
-
-    with pytest.raises(TypeError, match="respuesta inválida"):
-        await NotificacionesClient().marcar_como_leida(
-            "notification-id"
-        )

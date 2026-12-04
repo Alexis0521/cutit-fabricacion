@@ -39,6 +39,9 @@ Desktop.ini
 *.log
 *.tmp
 *.bak
+.deploy.lock
+.compose-deploy.*
+.env-deploy.*
 
 # SonarQube
 .scannerwork/

@@ -34,6 +34,8 @@ def crear_notificacion(actual=5, minimo=20, **cambios):
         "id": str(uuid4()),
         "tipo": "STOCK_BAJO_PRODUCTO",
         "destino": "fabricacion",
+        "mensaje": "Stock bajo de producto terminado",
+        "estado": "publicada",
         "productoId": "PT-001",
         "nombre": "Cadena 3/8",
         "stockActual": actual,
