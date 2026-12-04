@@ -1344,8 +1344,10 @@ async def test_sincronizacion_legacy_requiere_conciliacion(make_service):
         estado=EstadoFabricacion.CERRADA, sincronizacion=EstadoSincronizacion.NO_SINCRONIZADO
     )
     service, repository, _, inventario = make_service(entity)
-    with pytest.raises(DomainError, match="conciliación"):
+    with pytest.raises(DomainError) as error:
         await service.sincronizar(entity.id)
+    assert error.value.status_code == 503
+    assert "conciliación" in error.value.extra["motivo"]
     repository.save_cierre.assert_not_called()
     inventario.ingresar.assert_not_awaited()
 

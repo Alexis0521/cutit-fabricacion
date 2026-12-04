@@ -1,7 +1,7 @@
 import math
 import re
 from base64 import urlsafe_b64encode
-from datetime import date, datetime, timedelta, timezone
+from datetime import UTC, date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from fractions import Fraction
 from uuid import UUID
@@ -321,7 +321,7 @@ class FabricacionService:
         formula = await self._consultar_formula(entity.referencia_material)
 
         faltantes = []
-        for codigo, (unidad, tipo, requerido) in self._requerimientos_validacion(
+        for codigo, (unidad, tipo, requerido) in self._requerimientos_insumos(
             formula, entity.cantidad, terceros,
         ).items():
             disponible_decimal = await self._disponibilidad_insumo(codigo, tipo, unidad)
@@ -340,7 +340,7 @@ class FabricacionService:
 
         return self.repo.save(entity), []
 
-    def _requerimientos_validacion(
+    def _requerimientos_insumos(
         self, formula: dict, unidades: int, terceros: list[tuple[str, int]],
     ) -> dict[str, tuple[str, str, Decimal]]:
         insumos = [
@@ -581,17 +581,41 @@ class FabricacionService:
         entity.cerrar(datos.cantidad_producida, datos.fecha_cierre)
         entity.referencia_fabricacion = referencia
         entity.marcar_no_sincronizada()
-        await self._sincronizar_movimientos(entity, nuevo=True)
+        entity.ingreso_inventario = {"estado": "pendiente", "modo": settings.external_mode}
+        entity.salida_inventario = {"estado": "pendiente"}
+        await self._sincronizar_movimientos(entity)
         return entity
 
     async def sincronizar(self, fabricacion_id: str) -> Fabricacion:
         entity = self._get(fabricacion_id)
         entity.preparar_reintento_sincronizacion()
-        if not entity.fecha_cierre or not entity.referencia_fabricacion:
-            raise DomainError("El cierre anterior requiere conciliación con Inventario", 503)
+        ingreso, salida = entity.ingreso_inventario, entity.salida_inventario
+        if (
+            entity.fecha_cierre is None or not entity.referencia_fabricacion
+            or entity.cantidad_producida is None or not ingreso or not salida
+        ):
+            raise DomainError(
+                MSG_INVENTARIO_NO_DISPONIBLE, 503,
+                {"motivo": "El cierre anterior requiere conciliación con Inventario"},
+            )
+        if (
+            ingreso.get("modo") != settings.external_mode
+            or ingreso.get("estado") not in ("pendiente", "rechazado", "confirmado")
+            or salida.get("estado") not in ("pendiente", "rechazado", "confirmado")
+            or ("codigo" in ingreso) != isinstance(salida.get("lineas"), list)
+            or ("codigo" not in ingreso and (
+                ingreso.get("estado") != "pendiente" or salida.get("estado") != "pendiente"
+                or entity.inventario_salida_pendiente is not None
+            ))
+            or (ingreso.get("estado") == "confirmado") != entity.inventario_ingreso_confirmado
+        ):
+            raise DomainError(
+                MSG_INVENTARIO_NO_DISPONIBLE, 503,
+                {"motivo": "Los movimientos requieren conciliación con Inventario"},
+            )
         await self._sincronizar_movimientos(entity)
         if entity.sincronizacion != EstadoSincronizacion.SINCRONIZADO:
-            raise DomainError("El módulo de Inventario no está disponible por el momento", 503)
+            raise DomainError(MSG_INVENTARIO_NO_DISPONIBLE, 503)
         return entity
 
     def _get_orden(self, fabricacion_id: str) -> Fabricacion:
@@ -600,75 +624,107 @@ class FabricacionService:
             raise DomainError(MSG_ORDEN_NO_ENCONTRADA, 404)
         return entity
 
-    async def _sincronizar_movimientos(self, entity: Fabricacion, *, nuevo: bool = False) -> None:
+    @staticmethod
+    def _evidencia_movimiento(
+        movimiento: dict, estado: str, evidencia: dict, *, nuevo: bool = False,
+    ) -> dict:
+        intentos = movimiento.get("intentos", [])
+        if nuevo:
+            intentos = [*intentos, {
+                **evidencia, "estado": estado, "reclamadoEn": datetime.now(UTC).isoformat(),
+            }]
+        else:
+            intentos = [*intentos[:-1], {
+                **intentos[-1], **evidencia, "estado": estado,
+                "resueltoEn": datetime.now(UTC).isoformat(),
+            }]
+        return {**movimiento, "estado": estado, "intentos": intentos}
+
+    @staticmethod
+    def _evidencia_error_inventario(exc: Exception) -> dict:
+        evidencia: dict[str, str | int] = {"error": type(exc).__name__}
+        if isinstance(exc, httpx.HTTPStatusError):
+            evidencia["codigoHttp"] = exc.response.status_code
+        return evidencia
+
+    async def _sincronizar_movimientos(self, entity: Fabricacion) -> None:
         fecha = entity.fecha_cierre
         referencia = entity.referencia_fabricacion
         cantidad = entity.cantidad_producida
-        if fecha is None or referencia is None or cantidad is None:
+        ingreso, salida = entity.ingreso_inventario, entity.salida_inventario
+        if fecha is None or referencia is None or cantidad is None or ingreso is None or salida is None:
             raise ValueError("Faltan los datos del cierre")
 
-        ingreso = entity.ingreso_inventario or {"estado": "pendiente"}
-        salida = entity.salida_inventario or {"estado": "pendiente"}
-        if not nuevo and (
-            "incierto" in (ingreso["estado"], salida["estado"])
-            or ingreso.get("modo", settings.external_mode) != settings.external_mode
-        ):
-            return
-
+        # El CAS confirma el cierre y termina la transacción antes de consultar Inventario.
         self.repo.save_cierre(entity)
-        try:
-            if "codigo" not in ingreso:
+        if "codigo" not in ingreso:
+            try:
                 codigo, lineas = await self._preparar_movimientos(entity, cantidad)
-                ingreso = {
-                    "estado": "pendiente", "codigo": codigo, "modo": settings.external_mode,
+            except (DomainError, httpx.HTTPError, ValueError, TypeError) as exc:
+                entity.ingreso_inventario = {
+                    **ingreso, "preparacion": self._evidencia_error_inventario(exc),
                 }
-                salida = {"estado": "pendiente", "lineas": lineas}
-                entity.salida_inventario = salida
-        except (DomainError, httpx.HTTPError, ValueError, TypeError):
-            # Aun no se envio ningun movimiento. Se puede corregir la configuracion
-            # o el catalogo y volver a preparar el cierre.
-            return
+                self.repo.save_cierre(entity)
+                return
+            ingreso = {**ingreso, "codigo": codigo}
+            salida = {**salida, "lineas": lineas}
+            entity.salida_inventario = salida
+            entity.inventario_salida_pendiente = lineas
 
         if ingreso["estado"] != "confirmado":
-            entity.ingreso_inventario = {**ingreso, "estado": "incierto"}
+            ingreso = self._evidencia_movimiento(
+                ingreso, "incierto", {"codigo": ingreso["codigo"], "cantidad": str(cantidad)}, nuevo=True,
+            )
+            entity.ingreso_inventario = ingreso
             self.repo.save_cierre(entity)
+            evidencia: dict = {}
             try:
                 confirmado = await self.inventario.ingresar(
                     referencia, fecha, ingreso["codigo"], cantidad
                 )
-            except (httpx.ConnectError, httpx.ConnectTimeout):
-                confirmado = False
-            except (httpx.HTTPError, ValueError, TypeError):
-                return
-            entity.ingreso_inventario = {
-                **ingreso, "estado": "confirmado" if confirmado else "pendiente",
-            }
-            entity.inventario_ingreso_confirmado = confirmado
+                estado = "confirmado" if confirmado else "rechazado"
+            except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout) as exc:
+                estado, evidencia = "pendiente", self._evidencia_error_inventario(exc)
+            except (httpx.HTTPError, ValueError, TypeError) as exc:
+                estado, evidencia = "incierto", self._evidencia_error_inventario(exc)
+            entity.ingreso_inventario = self._evidencia_movimiento(ingreso, estado, evidencia)
+            entity.inventario_ingreso_confirmado = estado == "confirmado"
             self.repo.save_cierre(entity)
-            if not confirmado:
+            if not entity.inventario_ingreso_confirmado:
                 return
 
         pendientes = salida["lineas"]
         while pendientes:
             lote, siguientes = pendientes[:MAX_LINEAS_SALIDA], pendientes[MAX_LINEAS_SALIDA:]
-            entity.salida_inventario = {**salida, "lineas": pendientes, "estado": "incierto"}
+            salida = self._evidencia_movimiento(salida, "incierto", {"lineas": lote}, nuevo=True)
+            entity.salida_inventario = salida
             self.repo.save_cierre(entity)
             try:
                 rechazadas, detalles = await self.inventario.descontar(referencia, fecha, lote)
-            except (httpx.ConnectError, httpx.ConnectTimeout):
-                rechazadas, detalles = lote, []
-            except (httpx.HTTPError, ValueError, TypeError):
+            except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout) as exc:
+                entity.salida_inventario = self._evidencia_movimiento(
+                    salida, "pendiente", self._evidencia_error_inventario(exc),
+                )
+                self.repo.save_cierre(entity)
+                return
+            except (httpx.HTTPError, ValueError, TypeError) as exc:
+                entity.salida_inventario = self._evidencia_movimiento(
+                    salida, "incierto", self._evidencia_error_inventario(exc),
+                )
+                self.repo.save_cierre(entity)
                 return
             pendientes = rechazadas + siguientes
-            salida = {
-                "estado": "pendiente" if pendientes else "confirmado",
-                "lineas": pendientes,
-                "lineasRechazadas": detalles,
-                "confirmadas": [
-                    *salida.get("confirmadas", []),
-                    *(linea for linea in lote if linea not in rechazadas),
-                ],
-            }
+            confirmadas = [linea for linea in lote if linea not in rechazadas]
+            estado_lote = "rechazado" if rechazadas else "confirmado"
+            salida = self._evidencia_movimiento(salida, estado_lote, {
+                "confirmadas": confirmadas, "rechazadas": rechazadas, "lineasRechazadas": detalles,
+            })
+            salida.update(
+                estado="rechazado" if rechazadas else "pendiente" if pendientes else "confirmado",
+                lineas=pendientes,
+                lineasRechazadas=detalles,
+                confirmadas=[*salida.get("confirmadas", []), *confirmadas],
+            )
             entity.salida_inventario = salida
             entity.inventario_salida_pendiente = pendientes
             if not pendientes:
@@ -684,31 +740,16 @@ class FabricacionService:
             entity.referencia_material, entity.referencia_material
         )
         await self._consultar_articulo(codigo_producto, PRODUCTO_TERMINADO)
-        cantidades: dict[str, Decimal] = {}
-        tipos_unidades: dict[str, tuple[str, str]] = {}
-        formula = entity.formula_snapshot or {}
-        for item in self._insumos_formula(formula):
-            codigo = item["codigoMaterial"]
-            unidad = item["unidadMedida"]
-            if tipos_unidades.setdefault(codigo, (MATERIA_PRIMA, unidad)) != (MATERIA_PRIMA, unidad):
-                raise ValueError("Un componente tiene unidades incompatibles")
-            cantidad = Decimal(str(item["cantidadPorUnidad"])) * cantidad_producida
-            cantidades[codigo] = cantidades.get(codigo, Decimal(0)) + cantidad
-        for codigo, cantidad_tercero in self._insumos_terceros(entity):
-            if tipos_unidades.setdefault(codigo, (TERCERO, "und")) != (TERCERO, "und"):
-                raise ValueError("Un código aparece como materia prima y artículo de terceros")
-            cantidades[codigo] = cantidades.get(codigo, Decimal(0)) + cantidad_tercero
-
-        if not cantidades:
-            raise ValueError("La salida debe tener al menos una línea")
+        requerimientos = self._requerimientos_insumos(
+            entity.formula_snapshot or {}, cantidad_producida, self._insumos_terceros(entity),
+        )
         lineas = []
-        for codigo, total in cantidades.items():
-            tipo, unidad = tipos_unidades[codigo]
+        for codigo, (unidad, tipo, total) in requerimientos.items():
             await self._consultar_articulo(codigo, tipo, unidad)
             cantidad_texto = format(total, "f")
             entero, _, fraccion = cantidad_texto.partition(".")
             fraccion = fraccion.rstrip("0")
-            if len(fraccion) > (0 if unidad == "und" else 2):
+            if len(fraccion) > 2:
                 raise ValueError("La cantidad no respeta la precisión de Inventario")
             lineas.append({
                 "codigo": codigo,
@@ -766,9 +807,13 @@ class FabricacionService:
         lineas = salida.get("lineas")
         lineas = lineas if isinstance(lineas, list) else []
 
-        # Al reclamar un lote se guardan todas las lineas restantes. Solo se envia el primer lote.
-        inciertas = lineas[:MAX_LINEAS_SALIDA] if estado_salida == "incierto" else []
-        pendientes = lineas[len(inciertas):] if estado_salida in ("pendiente", "incierto") else []
+        intentos_salida = salida.get("intentos")
+        inciertas: list[dict] = []
+        if estado_salida == "incierto":
+            inciertas = intentos_salida[-1]["lineas"] if intentos_salida else lineas[:MAX_LINEAS_SALIDA]
+        pendientes = (
+            lineas[len(inciertas):] if estado_salida in ("pendiente", "rechazado", "incierto") else []
+        )
         rechazadas = salida.get("lineasRechazadas")
         insumos = [
             insumo for insumo in entity.insumos_terceros

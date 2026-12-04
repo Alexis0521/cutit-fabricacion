@@ -46,6 +46,7 @@ class InventarioClient:
             return True
         if respuesta.status_code in (400, 401, 403, 404, 422):
             return False
+        respuesta.raise_for_status()
         raise ValueError("Inventario no confirmó el ingreso")
 
     async def descontar(
@@ -70,6 +71,7 @@ class InventarioClient:
                 ) else []
             )
         if respuesta.status_code != 201:
+            respuesta.raise_for_status()
             raise ValueError("Inventario no confirmó la salida")
         resultado = respuesta.json()
         rechazadas = resultado.get("lineasRechazadas") if isinstance(resultado, dict) else None

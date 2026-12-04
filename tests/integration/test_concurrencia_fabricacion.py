@@ -4,20 +4,22 @@ import asyncio
 import os
 import time
 from concurrent.futures import ThreadPoolExecutor
+from datetime import date
 from threading import Event
 from unittest.mock import AsyncMock
 from uuid import UUID, uuid4
 
+import httpx
 import pytest
 from sqlalchemy import create_engine, text
 from sqlalchemy.orm import Session
 
-from app.application.schemas.fabricacion_schema import FabricacionUpdate
+from app.application.schemas.fabricacion_schema import FabricacionCierre, FabricacionUpdate
 from app.application.services.fabricacion_service import FabricacionService
 from app.core.config import settings
 from app.core.exceptions import DomainError
 from app.domain.entities.fabricacion import Fabricacion
-from app.domain.enums.estados import EstadoFabricacion, TipoProducto
+from app.domain.enums.estados import EstadoFabricacion, EstadoSincronizacion, TipoProducto
 from app.domain.validators import DatosOrden
 from app.infrastructure.database.connection import Base
 from app.infrastructure.repositories.fabricacion_repository import FabricacionRepository
@@ -54,7 +56,9 @@ def sembrar(engine, estado):
         return FabricacionRepository(db).save(Fabricacion(
             referencia_material="CAD-1", tipo_producto=TipoProducto.CADENA, cantidad=2,
             estado=estado,
-            formula_snapshot=FORMULA if estado == EstadoFabricacion.VALIDADA else None,
+            formula_snapshot=FORMULA if estado in (
+                EstadoFabricacion.VALIDADA, EstadoFabricacion.EN_PROCESO,
+            ) else None,
         )).id
 
 
@@ -182,3 +186,91 @@ def test_hu09_serializa_dos_notificaciones_distintas_para_la_misma_demanda(postg
 
     with Session(postgres) as db:
         assert [entity.id for entity in FabricacionRepository(db).list(0, 20)] == [orden.id]
+
+@pytest.mark.parametrize("movimiento", ["ingresar", "descontar"])
+def test_hu02_persiste_reclamo_sin_bloqueos_e_impide_envios_concurrentes(postgres, movimiento):
+    orden_id = sembrar(postgres, EstadoFabricacion.EN_PROCESO)
+    datos = FabricacionCierre(cantidadProducida=2, fechaCierre=date(2026, 1, 2).isoformat())
+
+    async def intercalar():
+        reclamada, continuar = asyncio.Event(), asyncio.Event()
+
+        async def esperar(*_):
+            assert not db1.in_transaction()
+            reclamada.set()
+            await asyncio.wait_for(continuar.wait(), timeout=5)
+            return True if movimiento == "ingresar" else ([], [])
+
+        with Session(postgres) as db1, Session(postgres) as db2:
+            primero = FabricacionService(db1)
+            segundo = FabricacionService(db2)
+            setattr(primero.inventario, movimiento, esperar)
+            segundo.inventario.ingresar = AsyncMock()
+            segundo.inventario.descontar = AsyncMock()
+            tarea = asyncio.create_task(primero.cerrar(orden_id, datos))
+            await asyncio.wait_for(reclamada.wait(), timeout=5)
+            try:
+                orden = segundo.repo.get(orden_id)
+                assert orden.estado == EstadoFabricacion.CERRADA
+                assert orden.sincronizacion == EstadoSincronizacion.NO_SINCRONIZADO
+                evidencia = orden.ingreso_inventario if movimiento == "ingresar" else orden.salida_inventario
+                assert evidencia["intentos"][-1]["estado"] == "incierto"
+                with pytest.raises(DomainError) as segundo_cierre:
+                    await segundo.cerrar(orden_id, datos)
+                assert segundo_cierre.value.status_code == 409
+                with pytest.raises(DomainError) as reintento:
+                    await segundo.sincronizar(orden_id)
+                assert reintento.value.status_code == 503
+                segundo.inventario.ingresar.assert_not_awaited()
+                segundo.inventario.descontar.assert_not_awaited()
+                db2.rollback()
+            finally:
+                continuar.set()
+            assert (await tarea).sincronizacion == EstadoSincronizacion.SINCRONIZADO
+
+    asyncio.run(intercalar())
+    with Session(postgres) as db:
+        orden = FabricacionRepository(db).get(orden_id)
+        assert orden.sync_attempts == 1
+        assert len(orden.ingreso_inventario["intentos"]) == len(orden.salida_inventario["intentos"]) == 1
+
+def test_hu02_dos_reintentos_compiten_sin_duplicar_movimientos(postgres):
+    orden_id = sembrar(postgres, EstadoFabricacion.EN_PROCESO)
+    datos = FabricacionCierre(cantidadProducida=2, fechaCierre="2026-01-02")
+
+    async def intercalar():
+        preparada, continuar = asyncio.Event(), asyncio.Event()
+        with Session(postgres) as db1, Session(postgres) as db2:
+            primero = FabricacionService(db1)
+            segundo = FabricacionService(db2)
+            primero.inventario.consultar_disponibilidad = AsyncMock(
+                side_effect=httpx.ConnectError("Inventario desconectado"),
+            )
+            await primero.cerrar(orden_id, datos)
+
+            async def esperar(_):
+                assert not db1.in_transaction()
+                preparada.set()
+                await asyncio.wait_for(continuar.wait(), timeout=5)
+                return {"disponible": 100}
+
+            primero.inventario.consultar_disponibilidad = esperar
+            primero.inventario.ingresar = AsyncMock()
+            primero.inventario.descontar = AsyncMock()
+            segundo.inventario.ingresar = AsyncMock(return_value=True)
+            segundo.inventario.descontar = AsyncMock(return_value=([], []))
+            tarea = asyncio.create_task(primero.sincronizar(orden_id))
+            await asyncio.wait_for(preparada.wait(), timeout=5)
+            try:
+                assert (await segundo.sincronizar(orden_id)).sincronizacion == EstadoSincronizacion.SINCRONIZADO
+            finally:
+                continuar.set()
+            with pytest.raises(DomainError) as conflicto:
+                await tarea
+            assert conflicto.value.status_code == 409
+            primero.inventario.ingresar.assert_not_awaited()
+            primero.inventario.descontar.assert_not_awaited()
+            segundo.inventario.ingresar.assert_awaited_once()
+            segundo.inventario.descontar.assert_awaited_once()
+
+    asyncio.run(intercalar())
