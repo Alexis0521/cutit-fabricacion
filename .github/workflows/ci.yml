@@ -18,7 +18,7 @@ jobs:
         image: postgres:16.8
         env:
           POSTGRES_USER: fabricacion_test
-          POSTGRES_PASSWORD: fabricacion_ci_only
+          POSTGRES_PASSWORD: ${{ secrets.CI_POSTGRES_PASSWORD }}
           POSTGRES_DB: fabricacion_test
         ports:
           - 5432/tcp
@@ -54,8 +54,21 @@ jobs:
       - name: Ejecutar pruebas y medir cobertura
         env:
           DATABASE_URL: sqlite://
-          FABRICACION_TEST_POSTGRES_URL: postgresql+psycopg://fabricacion_test:fabricacion_ci_only@127.0.0.1:${{ job.services.postgres.ports[5432] }}/fabricacion_test
-        run: python -m pytest --cov=app --cov-report=term-missing --cov-report=xml:coverage.xml --cov-fail-under=80
+          CI_POSTGRES_PASSWORD: ${{ secrets.CI_POSTGRES_PASSWORD }}
+          CI_POSTGRES_PORT: ${{ job.services.postgres.ports[5432] }}
+        run: |
+          : "${CI_POSTGRES_PASSWORD:?Configure the CI_POSTGRES_PASSWORD secret}"
+          export FABRICACION_TEST_POSTGRES_URL
+          FABRICACION_TEST_POSTGRES_URL="$(python - <<'PY'
+          import os
+          from urllib.parse import quote
+
+          password = quote(os.environ["CI_POSTGRES_PASSWORD"], safe="")
+          port = os.environ["CI_POSTGRES_PORT"]
+          print(f"postgresql+psycopg://fabricacion_test:{password}@127.0.0.1:{port}/fabricacion_test")
+          PY
+          )"
+          python -m pytest --cov=app --cov-report=term-missing --cov-report=xml:coverage.xml --cov-fail-under=80
 
       - name: Construir imagen Docker
         run: docker build -t cutit-fabricacion .
