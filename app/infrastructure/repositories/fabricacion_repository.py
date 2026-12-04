@@ -1,4 +1,7 @@
-from sqlalchemy import select, update
+from collections.abc import Iterator
+from contextlib import contextmanager
+
+from sqlalchemy import false, func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -20,10 +23,7 @@ class FabricacionRepository:
         return f"ORD-{secuencia.numero:06d}"
 
     def save(self, entity: Fabricacion) -> Fabricacion:
-        if not entity.id:
-            entity.id = self.siguiente_id()
-        model = self.db.get(FabricacionModel, entity.id)
-        data = {
+        data: dict[str, object] = {
             "referencia_material": entity.referencia_material,
             "notificacion_origen_id": entity.notificacion_origen_id,
             "tipo_producto": entity.tipo_producto,
@@ -46,23 +46,41 @@ class FabricacionRepository:
             "inventario_salida_pendiente": entity.inventario_salida_pendiente,
             "especificaciones": entity.especificaciones,
         }
-        if model is None:
-            model = FabricacionModel(id=entity.id, **data)
-            self.db.add(model)
-        else:
-            for key, value in data.items():
-                setattr(model, key, value)
+        if entity.id:
+            return self._actualizar(entity, data, "La orden fue actualizada por otra solicitud")
+
+        entity.id = self.siguiente_id()
+        model = FabricacionModel(id=entity.id, **data)
+        self.db.add(model)
         try:
+            self.db.flush()
+            guardada = self.to_entity(model)
             self.db.commit()
         except IntegrityError:
             self.db.rollback()
             if entity.notificacion_origen_id:
                 self.verificar_notificacion_no_registrada(entity.notificacion_origen_id)
             raise
-        self.db.refresh(model)
-        return self.to_entity(model)
+        return guardada
 
     def save_cierre(self, entity: Fabricacion) -> None:
+        self._actualizar(entity, {
+            "estado": entity.estado,
+            "sincronizacion": entity.sincronizacion,
+            "closed_at": entity.closed_at,
+            "cantidad_producida": entity.cantidad_producida,
+            "inventario_ingreso_confirmado": entity.inventario_ingreso_confirmado,
+            "inventario_salida_pendiente": entity.inventario_salida_pendiente,
+            "fecha_cierre": entity.fecha_cierre,
+            "referencia_fabricacion": entity.referencia_fabricacion,
+            "ingreso_inventario": entity.ingreso_inventario,
+            "salida_inventario": entity.salida_inventario,
+            "sync_attempts": entity.sync_attempts,
+        }, "El cierre fue actualizado por otra solicitud")
+
+    def _actualizar(
+        self, entity: Fabricacion, datos: dict[str, object], conflicto: str,
+    ) -> Fabricacion:
         revision = entity.revision_cierre
         stmt = (
             update(FabricacionModel)
@@ -70,30 +88,37 @@ class FabricacionRepository:
                 FabricacionModel.id == entity.id,
                 FabricacionModel.revision_cierre == revision,
             )
-            .values(
-                estado=entity.estado,
-                sincronizacion=entity.sincronizacion,
-                closed_at=entity.closed_at,
-                cantidad_producida=entity.cantidad_producida,
-                inventario_ingreso_confirmado=entity.inventario_ingreso_confirmado,
-                inventario_salida_pendiente=entity.inventario_salida_pendiente,
-                fecha_cierre=entity.fecha_cierre,
-                referencia_fabricacion=entity.referencia_fabricacion,
-                ingreso_inventario=entity.ingreso_inventario,
-                salida_inventario=entity.salida_inventario,
-                sync_attempts=entity.sync_attempts,
-                revision_cierre=revision + 1,
-            )
-            .returning(FabricacionModel.id)
+            .values(**datos, revision_cierre=revision + 1)
+            .returning(FabricacionModel)
         )
-        if self.db.execute(stmt).scalar_one_or_none() is None:
+        model = self.db.execute(
+            stmt, execution_options={"populate_existing": True}
+        ).scalar_one_or_none()
+        if model is None:
             self.db.rollback()
-            raise DomainError("El cierre fue actualizado por otra solicitud", 409)
+            raise DomainError(conflicto, 409)
+        guardada = self.to_entity(model)
         self.db.commit()
-        entity.revision_cierre += 1
+        entity.revision_cierre = guardada.revision_cierre
+        return guardada
+
+    @contextmanager
+    def bloquear_demanda(self, referencia_material: str) -> Iterator[None]:
+        """Serializa la comprobacion y el alta de HU09 en la misma transaccion."""
+        try:
+            if self.db.get_bind().dialect.name == "postgresql":
+                clave = func.hashtextextended(f"fabricacion:demanda:{referencia_material}", 0)
+                self.db.execute(select(func.pg_advisory_xact_lock(clave)))
+            else:
+                # SQLite serializa escritores. Adquiere el bloqueo sin cambiar filas.
+                self.db.execute(update(FabricacionModel).where(false()).values(revision_cierre=0))
+            yield
+        except Exception:
+            self.db.rollback()
+            raise
 
     def get(self, fabricacion_id: str) -> Fabricacion | None:
-        model = self.db.get(FabricacionModel, fabricacion_id)
+        model = self.db.get(FabricacionModel, fabricacion_id, populate_existing=True)
         return self.to_entity(model) if model else None
 
     def verificar_notificacion_no_registrada(self, notificacion_id: str) -> None:

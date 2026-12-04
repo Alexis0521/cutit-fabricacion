@@ -1,3 +1,4 @@
+from contextlib import nullcontext
 from unittest.mock import AsyncMock, Mock
 from uuid import UUID
 
@@ -195,6 +196,7 @@ async def test_mock_no_duplica_demanda_cubierta_por_otra_orden(monkeypatch):
     monkeypatch.setattr(settings, "external_mode", "mock")
     service = FabricacionService(Mock())
     service.repo.verificar_notificacion_no_registrada = Mock()
+    service.repo.bloquear_demanda = Mock(return_value=nullcontext())
     service.repo.buscar_orden_que_cubre_demanda = Mock(return_value=Mock(id="ORD-000100"))
     service.repo.save = Mock()
     with pytest.raises(DomainError) as error:

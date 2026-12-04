@@ -56,22 +56,31 @@ class Fabricacion:
         if self.observaciones and len(self.observaciones) > 250:
             raise DomainError("Las observaciones no pueden superar 250 caracteres", 422)
 
-    def validar(self) -> None:
+    def validar(self, formula: dict | None = None) -> None:
         if self.estado != EstadoFabricacion.REGISTRADA:
             raise DomainError("Solo se pueden validar órdenes Registradas")
+        self.formula_snapshot = formula
         self.estado = EstadoFabricacion.VALIDADA
 
     def iniciar(self, formula: dict) -> None:
         if self.estado != EstadoFabricacion.VALIDADA:
             raise DomainError("Solo se pueden iniciar órdenes Validadas")
-        if not isinstance(formula, dict) or not formula.get("version"):
-            raise DomainError("La fórmula está incompleta", 409)
-        if formula.get("estado") != "APROBADA":
-            raise DomainError("La fórmula ya no está aprobada", 409)
+        self.asegurar_formula_iniciable(formula)
         self.formula_version = str(formula["version"])
         self.formula_snapshot = formula
         self.started_at = datetime.now(UTC)
         self.estado = EstadoFabricacion.EN_PROCESO
+
+    @staticmethod
+    def asegurar_formula_iniciable(formula: dict) -> None:
+        if not isinstance(formula, dict) or not formula.get("version"):
+            raise DomainError("La fórmula está incompleta", 409)
+        if formula.get("estado") != "APROBADA":
+            raise DomainError("La fórmula ya no está aprobada", 409)
+
+    def invalidar_validacion(self) -> None:
+        self.formula_snapshot = None
+        self.estado = EstadoFabricacion.REGISTRADA
 
     def asegurar_en_proceso(self) -> None:
         if self.estado != EstadoFabricacion.EN_PROCESO:

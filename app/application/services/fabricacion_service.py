@@ -121,26 +121,28 @@ class FabricacionService:
         referencia = datos.referencia_material
         await self._validar_material_y_formula_notificacion(referencia)
 
-        orden_existente = self.repo.buscar_orden_que_cubre_demanda(referencia, datos.cantidad)
-        if orden_existente is not None:
-            raise DomainError(
-                "Ya existe una orden en curso que cubre la demanda de este producto", 409,
-                {
-                    "ordenId": orden_existente.id,
-                    "notificacionId": str(notificacion_id),
-                    "puedeMarcarComoAtendida": False,
-                },
-            )
+        with self.repo.bloquear_demanda(referencia):
+            self.repo.verificar_notificacion_no_registrada(origen)
+            orden_existente = self.repo.buscar_orden_que_cubre_demanda(referencia, datos.cantidad)
+            if orden_existente is not None:
+                raise DomainError(
+                    "Ya existe una orden en curso que cubre la demanda de este producto", 409,
+                    {
+                        "ordenId": orden_existente.id,
+                        "notificacionId": str(notificacion_id),
+                        "puedeMarcarComoAtendida": False,
+                    },
+                )
 
-        return self.repo.save(Fabricacion(
-            referencia_material=referencia,
-            notificacion_origen_id=origen,
-            tipo_producto=datos.tipo_producto,
-            cantidad=datos.cantidad,
-            especificaciones=datos.especificaciones,
-            insumos_terceros=datos.insumos_terceros,
-            observaciones=datos.observaciones,
-        ))
+            return self.repo.save(Fabricacion(
+                referencia_material=referencia,
+                notificacion_origen_id=origen,
+                tipo_producto=datos.tipo_producto,
+                cantidad=datos.cantidad,
+                especificaciones=datos.especificaciones,
+                insumos_terceros=datos.insumos_terceros,
+                observaciones=datos.observaciones,
+            ))
 
     async def _validar_material_y_formula_notificacion(
         self, referencia: str
@@ -270,12 +272,12 @@ class FabricacionService:
             )
 
         terceros = self._insumos_terceros(entity)
-        formula = await self.formula(fabricacion_id)
+        formula = await self._consultar_formula(entity.referencia_material)
 
         faltantes = []
         requerimientos: dict[tuple[str, str], Decimal] = {}
 
-        for insumo in formula["insumos"]:
+        for insumo in self._insumos_formula(formula):
             codigo = insumo["codigoMaterial"]
             unidad = insumo["unidadMedida"]
 
@@ -358,7 +360,7 @@ class FabricacionService:
         if faltantes:
             return entity, faltantes
 
-        entity.validar()
+        entity.validar(formula)
 
         return self.repo.save(entity), []
 
@@ -391,7 +393,7 @@ class FabricacionService:
             entity.estado == EstadoFabricacion.VALIDADA
             and requiere_revalidacion
         ):
-            entity.estado = EstadoFabricacion.REGISTRADA
+            entity.invalidar_validacion()
 
         return self.repo.save(entity)
 
@@ -424,10 +426,28 @@ class FabricacionService:
             )
 
         formula = await self._consultar_formula(entity.referencia_material)
-        if settings.external_mode != "mock":
-            self._insumos_formula(formula)
+        entity.asegurar_formula_iniciable(formula)
+        huella_actual = self._huella_formula(formula)
+        huella_validada = None
+        if entity.formula_snapshot is not None:
+            try:
+                huella_validada = self._huella_formula(entity.formula_snapshot)
+            except DomainError:
+                # Una captura anterior incompleta no acredita disponibilidad.
+                pass
+        if huella_validada != huella_actual:
+            entity.invalidar_validacion()
+            self.repo.save(entity)
+            raise DomainError("La fórmula requiere volver a validar la orden", 409)
         entity.iniciar(formula)
         return self.repo.save(entity)
+
+    def _huella_formula(self, formula: dict) -> tuple:
+        componentes = sorted(
+            (insumo["codigoMaterial"], insumo["unidadMedida"], insumo["cantidadPorUnidad"])
+            for insumo in self._insumos_formula(formula)
+        )
+        return formula.get("formulaId"), formula.get("version"), componentes
 
     async def formula(self, fabricacion_id: str) -> dict:
         entity = self._get(fabricacion_id)
