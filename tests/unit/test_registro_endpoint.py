@@ -11,6 +11,7 @@ from sqlalchemy.pool import StaticPool
 from app.application.services import fabricacion_service as service_module
 from app.core.config import settings
 from app.core.security import current_user
+from app.domain.enums.estados import EstadoFabricacion
 from app.infrastructure.database.connection import Base, get_db
 from app.infrastructure.database.models import FabricacionModel
 from app.infrastructure.external.materiales_client import MaterialesClient
@@ -124,6 +125,11 @@ def test_una_orden_rechazada_no_consume_identificador(entorno):
     ("cambios", "mensaje"),
     [
         ({"tipoProducto": "Motosierra"}, "El tipo de producto no es válido"),
+        ({"insumosTerceros": [{"tipo": "Tornillo", "cantidad": 2}]}, "Los insumos de terceros no son válidos"),
+        ({"insumosTerceros": [{"tipo": "Motosierra", "cantidad": -5}]}, "Los insumos de terceros no son válidos"),
+        ({"insumosTerceros": [{"tipo": "Kit complementario"}]}, "Los insumos de terceros no son válidos"),
+        ({"insumosTerceros": [{"cantidad": 2}]}, "Los insumos de terceros no son válidos"),
+        ({"especificaciones": {"paso": []}}, "Faltan las especificaciones técnicas"),
         ({"cantidad": 0}, "La cantidad debe ser un número entero mayor que cero"),
         ({"cantidad": 2.5}, "La cantidad debe ser un número entero mayor que cero"),
         ({"especificaciones": {}}, "Faltan las especificaciones técnicas"),
@@ -289,3 +295,66 @@ def test_sin_credenciales_devuelve_401(entorno):
 
     assert response.status_code == 401
     assert response.json() == {"detail": "Acceso no autorizado"}
+
+@pytest.mark.parametrize("campo", ["insumosTerceros", "insumos_terceros"])
+def test_modificacion_persiste_insumos_normalizados_e_invalida_orden(entorno, campo):
+    client, _, session_factory = entorno
+    creada = client.post("/fabricaciones", json=PAYLOAD)
+    assert creada.status_code == 201
+    orden_id = creada.json()["id"]
+    with session_factory() as db:
+        orden = db.get(FabricacionModel, orden_id)
+        assert orden is not None
+        orden.estado = EstadoFabricacion.VALIDADA
+        db.commit()
+
+    rechazada = client.patch(
+        f"/fabricaciones/{orden_id}",
+        json={campo: [{"tipo": "Kit complementario", "cantidad": -1}]},
+    )
+    assert rechazada.status_code == 422
+    with session_factory() as db:
+        orden = db.get(FabricacionModel, orden_id)
+        assert orden is not None
+        assert orden.estado == EstadoFabricacion.VALIDADA
+        assert orden.insumos_terceros == PAYLOAD["insumosTerceros"]
+
+    respuesta = client.patch(f"/fabricaciones/{orden_id}", json={
+        campo: [{"tipo": " Kit complementario ", "cantidad": 3}],
+        "especificaciones": {"atributo_tecnico": 0, "vacio": ""},
+    })
+
+    assert respuesta.status_code == 200
+    assert respuesta.json() == {
+        "mensaje": "Orden de fabricación modificada correctamente",
+        "id": orden_id,
+        "estado": "Registrada",
+    }
+    with session_factory() as db:
+        orden = db.get(FabricacionModel, orden_id)
+        assert orden is not None
+        assert orden.especificaciones == {"atributo_tecnico": 0}
+        assert orden.insumos_terceros == [{"tipo": "Kit complementario", "cantidad": 3}]
+
+
+@pytest.mark.parametrize("modificar", [False, True])
+def test_limite_de_cantidad_del_integer_postgresql(entorno, modificar):
+    cliente, _, sesiones = entorno
+    if modificar:
+        orden_id = cliente.post("/fabricaciones", json=PAYLOAD).json()["id"]
+
+        def enviar(cantidad):
+            return cliente.patch(f"/fabricaciones/{orden_id}", json={"cantidad": cantidad})
+    else:
+        def enviar(cantidad):
+            return cliente.post("/fabricaciones", json={**PAYLOAD, "cantidad": cantidad})
+
+    limite = 2**31 - 1
+    aceptada = enviar(limite)
+    assert aceptada.status_code == (200 if modificar else 201)
+    orden_id = aceptada.json()["id"]
+    rechazada = enviar(limite + 1)
+    assert rechazada.status_code == 422
+    assert rechazada.json()["detail"] == "La cantidad debe ser un número entero mayor que cero"
+    with sesiones() as db:
+        assert db.get(FabricacionModel, orden_id).cantidad == limite

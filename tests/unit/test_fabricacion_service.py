@@ -1,3 +1,4 @@
+from contextlib import nullcontext
 from datetime import date
 from unittest.mock import AsyncMock, Mock
 
@@ -5,6 +6,7 @@ import httpx
 import pytest
 
 from app.application.schemas.fabricacion_schema import (
+    ConsultaFabricaciones,
     FabricacionCierre,
     FabricacionCreate,
     FabricacionUpdate,
@@ -25,7 +27,7 @@ from app.infrastructure.repositories.fabricacion_repository import FabricacionRe
 FORMULA = {
     "estado": "APROBADA",
     "version": "2",
-    "items": [{"codigo": "ACERO", "cantidad": 100}],
+    "items": [{"codigo": "ACERO", "descripcion": "Acero", "cantidad": 100, "unidad": "g"}],
 }
 
 
@@ -65,6 +67,7 @@ def make_service(monkeypatch: pytest.MonkeyPatch):
     def factory(fabricacion: Fabricacion | None = None):
         repository = Mock(spec=FabricacionRepository)
         repository.get.return_value = fabricacion
+        repository.bloquear_demanda.return_value = nullcontext()
         repository.save.side_effect = lambda entity: entity
 
         materiales = Mock(spec=MaterialesClient)
@@ -469,7 +472,7 @@ async def test_modificar_actualiza_campos_en_orden_registrada(make_service):
     data = FabricacionUpdate(
         cantidad=5,
         especificaciones_tecnicas="Acero inoxidable",
-        insumos_terceros=[{"nombre": "Tornillo", "cantidad": 4}],
+        insumos_terceros=[{"tipo": "Kit complementario", "cantidad": 4}],
         observaciones="Orden urgente",
     )
 
@@ -478,7 +481,7 @@ async def test_modificar_actualiza_campos_en_orden_registrada(make_service):
     assert result is entity
     assert entity.cantidad == 5
     assert entity.especificaciones_tecnicas == "Acero inoxidable"
-    assert entity.insumos_terceros == [{"nombre": "Tornillo", "cantidad": 4}]
+    assert entity.insumos_terceros == [{"tipo": "Kit complementario", "cantidad": 4}]
     assert entity.observaciones == "Orden urgente"
     assert entity.estado == EstadoFabricacion.REGISTRADA
     repository.save.assert_called_once_with(entity)
@@ -491,7 +494,7 @@ async def test_modificar_actualiza_campos_en_orden_registrada(make_service):
         ("cantidad", 5),
         ("especificaciones", {"paso": "3/8"}),
         ("especificaciones_tecnicas", "Acero inoxidable"),
-        ("insumos_terceros", [{"nombre": "Tornillo", "cantidad": 4}]),
+        ("insumos_terceros", [{"tipo": "Kit complementario", "cantidad": 4}]),
     ],
 )
 async def test_modificar_datos_productivos_reinicia_validacion(
@@ -500,7 +503,7 @@ async def test_modificar_datos_productivos_reinicia_validacion(
     entity = make_fabricacion(
         estado=EstadoFabricacion.VALIDADA,
         especificaciones_tecnicas="Acero al carbono",
-        insumos_terceros=[{"nombre": "Tuerca", "cantidad": 2}],
+        insumos_terceros=[{"tipo": "Motosierra", "cantidad": 2}],
     )
     service, repository, _, _ = make_service(entity)
 
@@ -565,7 +568,9 @@ async def test_modificar_rechaza_orden_fuera_de_estado_permitido(
     with pytest.raises(DomainError) as error:
         service.modificar(entity.id, FabricacionUpdate(cantidad=5))
 
-    assert error.value.status_code == 409
+    assert (error.value.status_code, error.value.message) == (
+        409, "La orden ya inició su producción y no puede modificarse",
+    )
     assert entity.estado == estado
     assert entity.cantidad == 3
     repository.save.assert_not_called()
@@ -578,7 +583,7 @@ async def test_modificar_orden_inexistente_devuelve_404(make_service):
     with pytest.raises(DomainError) as error:
         service.modificar("ORD-000124", FabricacionUpdate(cantidad=5))
 
-    assert error.value.status_code == 404
+    assert (error.value.status_code, error.value.message) == (404, "No se encontró la orden")
     repository.save.assert_not_called()
 
 
@@ -638,7 +643,8 @@ async def test_validar_se_detiene_si_formula_es_invalida(
 
 
 @pytest.mark.anyio
-async def test_validar_inventario_no_disponible(make_service):
+@pytest.mark.parametrize("falla_http", [False, True])
+async def test_validar_inventario_no_disponible(make_service, falla_http):
     entity = make_fabricacion()
 
     service, repository, materiales, inventario = make_service(entity)
@@ -653,7 +659,7 @@ async def test_validar_inventario_no_disponible(make_service):
     }
 
     inventario.consultar_disponibilidad.side_effect = (
-        httpx.ConnectError("Inventario no disponible")
+        respuesta_http(500) if falla_http else httpx.ConnectError("Inventario no disponible")
     )
 
     with pytest.raises(DomainError) as error:
@@ -726,6 +732,7 @@ async def test_formula_json_invalido_devuelve_503(make_service):
 async def test_iniciar_obtiene_formula_aprobada_y_guarda_transicion(make_service):
     entity = make_fabricacion(
         estado=EstadoFabricacion.VALIDADA,
+        formula_snapshot=FORMULA,
         fabricante_id="fab-1",
     )
     service, repository, materiales, _ = make_service(entity)
@@ -751,7 +758,7 @@ async def test_iniciar_propaga_error_de_entidad_si_no_esta_validada(make_service
     service, repository, materiales, _ = make_service(entity)
     materiales.obtener_formula.return_value = FORMULA
 
-    with pytest.raises(DomainError, match="Solo se pueden iniciar"):
+    with pytest.raises(DomainError, match="No es posible iniciar la producción"):
         await service.iniciar(
             entity.id,
             {"role": "GERENTE_FABRICACION"},
@@ -777,6 +784,7 @@ async def test_iniciar_rechaza_fabricante_no_asignado(make_service):
         )
 
     assert error.value.status_code == 403
+    assert error.value.message == "No tiene autorización para realizar esta operación"
     assert entity.estado == EstadoFabricacion.VALIDADA
     materiales.obtener_formula.assert_not_awaited()
     repository.save.assert_not_called()
@@ -786,6 +794,7 @@ async def test_iniciar_rechaza_fabricante_no_asignado(make_service):
 async def test_iniciar_gerente_puede_iniciar_orden_sin_fabricante_asignado(make_service):
     entity = make_fabricacion(
         estado=EstadoFabricacion.VALIDADA,
+        formula_snapshot=FORMULA,
     )
     service, repository, materiales, _ = make_service(entity)
     materiales.obtener_formula.return_value = FORMULA
@@ -854,6 +863,12 @@ async def test_iniciar_formula_no_aprobada_conserva_estado_validado(
         )
 
     assert error.value.status_code == 409
+    if estado == "RECHAZADA_POR_INFRACCION":
+        assert error.value.message == (
+            "La fórmula de la referencia fue rechazada por infracción de patente y no puede fabricarse"
+        )
+    else:
+        assert error.value.message == "La fórmula de la referencia aún no está aprobada"
     assert entity.estado == EstadoFabricacion.VALIDADA
     repository.save.assert_not_called()
 
@@ -965,7 +980,7 @@ async def test_http_mapea_detalle_y_solo_inicia_si_esta_aprobada(
 ):
     entity = make_fabricacion(estado=EstadoFabricacion.VALIDADA)
     entity.referencia_material = "CAD-3/8-050"
-    service, repository, materiales, _ = make_service(entity)
+    service, repository, materiales, inventario = make_service(entity)
     monkeypatch.setattr(settings, "external_mode", "http")
     monkeypatch.setattr(settings, "materiales_nombre_formula_es_referencia", True)
     materiales.buscar_formulas.return_value = [
@@ -1013,6 +1028,11 @@ async def test_http_mapea_detalle_y_solo_inicia_si_esta_aprobada(
     }
     materiales.obtener_formula.assert_awaited_once_with("form-002")
     if estado == "APROBADA":
+        entity.estado = EstadoFabricacion.REGISTRADA
+        inventario.consultar_disponibilidad.return_value = {
+            "tipo": "MATERIA_PRIMA", "unidadMedida": "g", "disponible": 10,
+        }
+        await service.validar(entity.id)
         await service.iniciar(entity.id, {"role": "GERENTE_FABRICACION"})
         assert entity.estado == EstadoFabricacion.EN_PROCESO
         assert entity.formula_snapshot["items"][0]["codigo"] == "MP-00001"
@@ -1216,6 +1236,7 @@ FORMULA_CIERRE = {
 
 @pytest.mark.anyio
 async def test_cierre_parcial_reintenta_solo_la_linea_rechazada(make_service, monkeypatch):
+    monkeypatch.setattr(service_module, "_hoy_inventario", lambda: date(2026, 1, 2))
     monkeypatch.setattr(settings, "external_mode", "http")
     monkeypatch.setattr(settings, "inventario_producto_por_referencia", {"MAT-1": "PT-00001"})
     monkeypatch.setattr(settings, "inventario_tercero_por_tipo", {"Motosierra": "AT-00001"})
@@ -1224,6 +1245,7 @@ async def test_cierre_parcial_reintenta_solo_la_linea_rechazada(make_service, mo
         formula_snapshot=FORMULA_CIERRE,
         insumos_terceros=[{"tipo": "Motosierra", "cantidad": 2}],
     )
+    entity.modo_produccion = "http"
     service, repository, materiales, inventario = make_service(entity)
     inventario.consultar_disponibilidad.side_effect = [
         {"tipo": "PRODUCTO_TERMINADO"}, {"tipo": "MATERIA_PRIMA", "unidadMedida": "g"},
@@ -1305,12 +1327,14 @@ async def test_cierre_rechaza_datos_invalidos(make_service, cantidad, fecha):
 
 @pytest.mark.anyio
 async def test_cierre_sin_mapeo_tercero_es_irreversible_y_queda_pendiente(make_service, monkeypatch):
+    monkeypatch.setattr(service_module, "_hoy_inventario", lambda: date(2026, 1, 2))
     monkeypatch.setattr(settings, "external_mode", "http")
     monkeypatch.setattr(settings, "inventario_tercero_por_tipo", {})
     entity = make_fabricacion(
         estado=EstadoFabricacion.EN_PROCESO, formula_snapshot=FORMULA_CIERRE,
         insumos_terceros=[{"tipo": "Motosierra", "cantidad": 1}],
     )
+    entity.modo_produccion = "http"
     service, _, _, inventario = make_service(entity)
     inventario.consultar_disponibilidad.return_value = {"tipo": "PRODUCTO_TERMINADO"}
     await service.cerrar(entity.id, DATOS_CIERRE)
@@ -1326,8 +1350,10 @@ async def test_sincronizacion_legacy_requiere_conciliacion(make_service):
         estado=EstadoFabricacion.CERRADA, sincronizacion=EstadoSincronizacion.NO_SINCRONIZADO
     )
     service, repository, _, inventario = make_service(entity)
-    with pytest.raises(DomainError, match="conciliación"):
+    with pytest.raises(DomainError) as error:
         await service.sincronizar(entity.id)
+    assert error.value.status_code == 503
+    assert "conciliación" in error.value.extra["motivo"]
     repository.save_cierre.assert_not_called()
     inventario.ingresar.assert_not_awaited()
 
@@ -1349,13 +1375,210 @@ def test_obtener_falla_si_no_existe_la_fabricacion(make_service):
     assert error.value.status_code == 404
 
 
-def test_listar_calcula_offset_de_pagina_y_devuelve_resultados(make_service):
-    first = make_fabricacion()
-    second = make_fabricacion(estado=EstadoFabricacion.VALIDADA)
-    service, repository, _, _ = make_service()
-    repository.list.return_value = [first, second]
+@pytest.mark.anyio
+async def test_listar_calcula_offset_de_pagina_y_devuelve_resultados(make_service):
+    service, repository, _, inventario = make_service()
+    repository.listar_resumen.return_value = ([], 21)
+    pagina, filtros = ConsultaFabricaciones(pagina=3, estado="Validada").validar_filtros(-5)
 
-    result = service.listar(page=3, estado="Validada")
+    result = await service.listar(pagina, filtros)
 
-    assert result == [first, second]
-    repository.list.assert_called_once_with(40, 20, "Validada")
+    assert result.model_dump() == {"items": [], "pagina": 3, "tamano": 20, "total": 21}
+    repository.listar_resumen.assert_called_once_with(filtros, 40, 20, None)
+    inventario.consultar_disponibilidad.assert_not_awaited()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "captura",
+    [
+        None,
+        {"version": "1", "items": FORMULA["items"]},
+        {**FORMULA, "formulaId": "form-otra"},
+        {**FORMULA, "items": [{**FORMULA["items"][0], "cantidad": 90}]},
+        {**FORMULA, "items": [{**FORMULA["items"][0], "unidad": "kg"}]},
+        {**FORMULA, "items": [{**FORMULA["items"][0], "codigo": "BRONCE"}]},
+        {**FORMULA, "items": []},
+    ],
+)
+async def test_iniciar_invalida_si_la_formula_no_coincide_con_la_validada(make_service, captura):
+    entity = make_fabricacion(estado=EstadoFabricacion.VALIDADA, formula_snapshot=captura)
+    service, repo, _, inventario = make_service(entity)
+    with pytest.raises(DomainError, match="volver a validar") as error:
+        await service.iniciar(entity.id, {"role": "GERENTE_FABRICACION"})
+    assert error.value.status_code == 409
+    assert entity.estado == EstadoFabricacion.REGISTRADA
+    assert entity.formula_snapshot is None
+    assert entity.started_at is None
+    repo.save.assert_called_once_with(entity)
+    inventario.consultar_disponibilidad.assert_not_awaited()
+
+@pytest.mark.anyio
+async def test_validacion_suma_materias_primas_y_usa_total_de_terceros(make_service, monkeypatch):
+    monkeypatch.setattr(settings, "inventario_tercero_por_tipo", {
+        "Motosierra": "AT-00001", "Kit complementario": "AT-00002",
+    })
+    entity = make_fabricacion(insumos_terceros=[
+        {"tipo": "Motosierra", "cantidad": 1},
+        {"tipo": "Motosierra", "cantidad": 2},
+        {"tipo": "Kit complementario", "cantidad": 1},
+    ])
+    service, repo, materiales, inventario = make_service(entity)
+    item = FORMULA["items"][0]
+    materiales.obtener_formula.return_value = {
+        **FORMULA, "items": [{**item, "cantidad": 0.25}, {**item, "cantidad": 0.75}],
+    }
+    inventario.consultar_disponibilidad.side_effect = [
+        {"disponible": 2.5, "unidadMedida": "g"},
+        {"disponible": 2},
+        {"disponible": 1},
+    ]
+    resultado, faltantes = await service.validar(entity.id)
+    assert resultado.estado == EstadoFabricacion.REGISTRADA
+    assert [(x["codigoMaterial"], x["requerido"], x["faltante"]) for x in faltantes] == [
+        ("ACERO", 3, 0.5), ("AT-00001", 3, 1),
+    ]
+    assert [x.args[0] for x in inventario.consultar_disponibilidad.await_args_list] == [
+        "ACERO", "AT-00001", "AT-00002",
+    ]
+    repo.save.assert_not_called()
+    inventario.ingresar.assert_not_awaited()
+    inventario.descontar.assert_not_awaited()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("items", [
+    [FORMULA["items"][0], {**FORMULA["items"][0], "unidad": "kg"}],
+    [{**FORMULA["items"][0], "unidad": "und", "cantidad": 0.5}],
+])
+async def test_validacion_rechaza_requerimientos_incompatibles_sin_consultar_stock(make_service, items):
+    entity = make_fabricacion()
+    service, repo, materiales, inventario = make_service(entity)
+    materiales.obtener_formula.return_value = {**FORMULA, "items": items}
+
+    with pytest.raises(DomainError) as error:
+        await service.validar(entity.id)
+    assert error.value.status_code == 409
+    inventario.consultar_disponibilidad.assert_not_awaited()
+    repo.save.assert_not_called()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(("ficha", "status", "mensaje"), [
+    ({"disponible": "NaN"}, 503, "El módulo de Inventario no está disponible por el momento"),
+    ({"disponible": True}, 503, "El módulo de Inventario no está disponible por el momento"),
+    ({"disponible": -1}, 503, "El módulo de Inventario no está disponible por el momento"),
+    ({"disponible": 500, "tipo": "PRODUCTO_TERMINADO", "unidadMedida": "g"}, 409,
+     "El tipo del insumo MP-00001 no coincide con Inventario"),
+    ({"disponible": 500, "tipo": "MATERIA_PRIMA", "unidadMedida": "kg"}, 409,
+     "La unidad del insumo MP-00001 no coincide con Inventario"),
+])
+async def test_validacion_http_distingue_errores_de_stock_tipo_y_unidad(
+    make_service, monkeypatch, ficha, status, mensaje,
+):
+    monkeypatch.setattr(settings, "external_mode", "http")
+    monkeypatch.setattr(settings, "materiales_formula_por_referencia", {"MAT-1": "form-001"})
+    entity = make_fabricacion()
+    service, repo, materiales, inventario = make_service(entity)
+    materiales.buscar_formulas.return_value = []
+    materiales.obtener_formula.return_value = {
+        "formulaId": "form-001", "version": 1, "estado": "APROBADA", "componentes": [
+            {"sku": "MP-00001", "nombre": "Acero", "cantidad": 100, "unidadMedida": "g"},
+        ],
+    }
+    inventario.consultar_disponibilidad.return_value = ficha
+
+    with pytest.raises(DomainError) as error:
+        await service.validar(entity.id)
+    assert (error.value.status_code, error.value.message) == (status, mensaje)
+    assert entity.estado == EstadoFabricacion.REGISTRADA
+    repo.save.assert_not_called()
+    inventario.ingresar.assert_not_awaited()
+    inventario.descontar.assert_not_awaited()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(("formula", "status", "mensaje"), [
+    ({}, 404, "No existe una fórmula para esa referencia"),
+    ({"version": 1}, 409, "La fórmula está incompleta"),
+    ({"estado": "APROBADA", "version": 1, "items": []}, 409, "La fórmula está incompleta"),
+])
+async def test_iniciar_distingue_formula_ausente_e_incompleta(make_service, formula, status, mensaje):
+    entity = make_fabricacion(estado=EstadoFabricacion.VALIDADA)
+    service, repo, materiales, _ = make_service(entity)
+    materiales.obtener_formula.return_value = formula
+    with pytest.raises(DomainError) as error:
+        await service.iniciar(entity.id, {"role": "GERENTE_FABRICACION"})
+    assert (error.value.status_code, error.value.message) == (status, mensaje)
+    assert entity.estado == EstadoFabricacion.VALIDADA
+    repo.save.assert_not_called()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("anterior", ["mock", None])
+async def test_inicio_http_invalida_validacion_sin_evidencia_http(make_service, monkeypatch, anterior):
+    monkeypatch.setattr(settings, "external_mode", "http")
+    orden = make_fabricacion(estado=EstadoFabricacion.VALIDADA, formula_snapshot=FORMULA)
+    orden.modo_produccion = anterior
+    service, repo, _, _ = make_service(orden)
+    monkeypatch.setattr(service, "_consultar_formula", AsyncMock(return_value=FORMULA))
+    with pytest.raises(DomainError, match="requiere volver a validar") as fallo:
+        await service.iniciar(orden.id, {"role": "GERENTE_FABRICACION"})
+    assert fallo.value.status_code == 409
+    assert orden.estado == EstadoFabricacion.REGISTRADA
+    assert orden.modo_produccion is None
+    repo.save.assert_called_once_with(orden)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("modo", ["mock", "http"])
+async def test_validar_e_iniciar_registran_modo_verificado(make_service, monkeypatch, modo):
+    monkeypatch.setattr(settings, "external_mode", modo)
+    orden = make_fabricacion()
+    service, _, _, inventario = make_service(orden)
+    monkeypatch.setattr(service, "_consultar_formula", AsyncMock(return_value=FORMULA))
+    inventario.consultar_disponibilidad.return_value = {
+        "disponible": 1000, "tipo": "MATERIA_PRIMA", "unidadMedida": "g",
+    }
+    validada, faltantes = await service.validar(orden.id)
+    assert not faltantes
+    assert validada.modo_produccion == modo
+    iniciada = await service.iniciar(orden.id, {"role": "GERENTE_FABRICACION"})
+    assert iniciada.modo_produccion == modo
+    assert iniciada.estado == EstadoFabricacion.EN_PROCESO
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(("unidad", "version", "estado_http"), [
+    *((unidad, 0, 200) for unidad in ("und", "g", "kg", "mL", "L", "m")),
+    ("m3", 1, 409), ("ml", 1, 409), ("g", "1", 409), ("g", True, 409), ("g", 1.5, 409),
+])
+async def test_formula_http_usa_unidades_exactas_y_version_entera(
+    make_service, monkeypatch, unidad, version, estado_http,
+):
+    monkeypatch.setattr(settings, "external_mode", "http")
+    orden = make_fabricacion(estado=EstadoFabricacion.VALIDADA)
+    orden.referencia_material = "CAD-001"
+    orden.modo_produccion = "http"
+    monkeypatch.setattr(settings, "materiales_formula_por_referencia", {"CAD-001": "form-001"})
+    service, repo, materiales, _ = make_service(orden)
+    materiales.buscar_formulas.return_value = []
+    materiales.obtener_formula.return_value = {
+        "formulaId": "form-001", "nombre": "Fórmula", "version": version,
+        "estado": "APROBADA",
+        "componentes": [{"sku": "MP-00001", "nombre": "Acero", "cantidad": 1, "unidadMedida": unidad}],
+    }
+    if estado_http == 409:
+        with pytest.raises(DomainError) as error:
+            await service.formula(orden.id)
+        assert error.value.status_code == 409
+        repo.save.assert_not_called()
+    else:
+        orden.formula_snapshot = {
+            "formulaId": "form-001", "version": version,
+            "items": [{"codigo": "MP-00001", "descripcion": "Acero", "cantidad": 1, "unidad": unidad}],
+        }
+        assert (await service.formula(orden.id))["insumos"][0]["unidadMedida"] == unidad
+        iniciada = await service.iniciar(orden.id, {"role": "GERENTE_FABRICACION"})
+        assert iniciada.formula_version == str(version)
+        assert iniciada.estado == EstadoFabricacion.EN_PROCESO

@@ -182,7 +182,7 @@ def test_manufacturer_without_subject_cannot_register_order(api_client):
         {"cantidad": 5},
         {"especificaciones": {"paso": "3/8"}},
         {"especificaciones_tecnicas": "Acero inoxidable"},
-        {"insumos_terceros": [{"nombre": "Tornillo", "cantidad": 4}]},
+        {"insumos_terceros": [{"tipo": "Kit complementario", "cantidad": 4}]},
         {"observaciones": "Prioridad alta"},
     ],
 )
@@ -229,7 +229,7 @@ def test_modificar_permite_fabricante_autenticado(api_client):
 
 @pytest.mark.parametrize(
     "campo",
-    ["id", "tipo_producto", "referencia_material", "referencia_producto"],
+    ["id", "tipoProducto", "tipo_producto", "referenciaProducto", "referencia_material", "referencia_producto"],
 )
 def test_modificar_rechaza_campos_no_modificables(api_client, campo):
     client, service = api_client
@@ -240,40 +240,54 @@ def test_modificar_rechaza_campos_no_modificables(api_client, campo):
     )
 
     assert response.status_code == 422
+    assert response.json() == {"detail": "El tipo de producto y la referencia no se pueden modificar"}
     service.modificar.assert_not_called()
 
 
 @pytest.mark.parametrize(
-    "payload",
+    ("payload", "mensaje"),
     [
-        {},
-        {"cantidad": 0},
-        {"cantidad": True},
-        {"cantidad": 2.5},
-        {"cantidad": None},
-        {"especificaciones_tecnicas": ""},
-        {"especificaciones_tecnicas": "   "},
-        {"especificaciones_tecnicas": None},
-        {"insumos_terceros": "no es una lista"},
-        {"observaciones": "x" * 251},
+        (None, "No se indicó ningún dato a modificar"),
+        ({}, "No se indicó ningún dato a modificar"),
+        *[
+            ({"cantidad": valor}, "La cantidad debe ser un número entero mayor que cero")
+            for valor in (0, -1, True, 2.5, "8", None)
+        ],
+        *[
+            ({campo: valor}, "Faltan las especificaciones técnicas")
+            for campo, valor in (
+                ("especificaciones", {}), ("especificaciones", None),
+                ("especificaciones", {"paso": []}), ("especificaciones", {"": "3/8"}),
+                ("especificaciones_tecnicas", ""), ("especificaciones_tecnicas", "   "),
+                ("especificaciones_tecnicas", None),
+            )
+        ],
+        *[
+            ({campo: valor}, "Los insumos de terceros no son válidos")
+            for campo, valor in (
+                ("insumos_terceros", "no es una lista"),
+                ("insumosTerceros", [{"tipo": "Tornillo", "cantidad": 1}]),
+                ("insumosTerceros", [{"tipo": "Motosierra", "cantidad": -5}]),
+                ("insumosTerceros", [{"tipo": "Kit complementario"}]),
+                ("insumosTerceros", [{"cantidad": 2}]),
+            )
+        ],
+        ({"observaciones": "x" * 251}, "Las observaciones no pueden superar 250 caracteres"),
     ],
 )
-def test_modificar_rechaza_body_vacio_y_datos_invalidos(api_client, payload):
+def test_modificar_rechaza_body_vacio_y_datos_invalidos(api_client, payload, mensaje):
     client, service = api_client
-
-    response = client.patch(
-        f"/fabricaciones/{uuid4()}",
-        json=payload,
-    )
+    response = client.patch(f"/fabricaciones/{uuid4()}", json=payload)
 
     assert response.status_code == 422
+    assert response.json() == {"detail": mensaje}
     service.modificar.assert_not_called()
 
 
 def test_modificar_orden_inexistente_devuelve_404(api_client):
     client, service = api_client
     service.modificar.side_effect = DomainError(
-        "Fabricación no encontrada",
+        "No se encontró la orden",
         404,
     )
 
@@ -283,12 +297,13 @@ def test_modificar_orden_inexistente_devuelve_404(api_client):
     )
 
     assert response.status_code == 404
+    assert response.json() == {"detail": "No se encontró la orden"}
 
 
 def test_modificar_estado_no_permitido_devuelve_409(api_client):
     client, service = api_client
     service.modificar.side_effect = DomainError(
-        "Solo se pueden modificar órdenes Registradas o Validadas",
+        "La orden ya inició su producción y no puede modificarse",
         409,
     )
 
@@ -298,6 +313,7 @@ def test_modificar_estado_no_permitido_devuelve_409(api_client):
     )
 
     assert response.status_code == 409
+    assert response.json() == {"detail": "La orden ya inició su producción y no puede modificarse"}
 
 
 @pytest.mark.parametrize(
@@ -551,12 +567,12 @@ def test_iniciar_returns_updated_fabricacion(api_client):
 def test_iniciar_returns_service_conflict(api_client):
     client, service = api_client
     entity_id = ID_ORDEN
-    service.iniciar.side_effect = DomainError("Solo se pueden iniciar órdenes Validadas", 409)
+    service.iniciar.side_effect = DomainError("No es posible iniciar la producción de la orden en su estado actual", 409)
 
     response = client.patch(f"/fabricaciones/{entity_id}/inicio")
 
     assert response.status_code == 409
-    assert response.json() == {"detail": "Solo se pueden iniciar órdenes Validadas"}
+    assert response.json() == {"detail": "No es posible iniciar la producción de la orden en su estado actual"}
 
 
 def test_iniciar_maps_missing_order_to_404(api_client):
@@ -604,7 +620,7 @@ def test_iniciar_rechaza_fabricante_no_asignado(api_client):
         "sub": "fab-2",
     }
     service.iniciar.side_effect = DomainError(
-        "Solo el fabricante asignado puede iniciar esta orden",
+        "No tiene autorización para realizar esta operación",
         403,
     )
 
@@ -876,16 +892,17 @@ def test_sincronizar_error_inesperado_devuelve_500(api_client):
     assert response.json() == {"detail": MSG_ERROR_500}
 
 
-def test_listar_returns_items_and_passes_filters(api_client):
+def test_listar_conserva_page_como_alias_y_delega_filtros(api_client):
     client, service = api_client
-    entities = [make_fabricacion(), make_fabricacion(estado=EstadoFabricacion.VALIDADA)]
-    service.listar.return_value = entities
+    service.listar.return_value = {"items": [], "pagina": 2, "tamano": 20, "total": 0}
 
     response = client.get("/fabricaciones?page=2&estado=Validada&modo=urgencia")
 
     assert response.status_code == 200
-    assert response.json() == [fabricacion_json(entity) for entity in entities]
-    service.listar.assert_called_once_with(2, "Validada")
+    assert response.json() == {"items": [], "pagina": 2, "tamano": 20, "total": 0}
+    service.listar.assert_awaited_once()
+    pagina, filtros = service.listar.await_args.args
+    assert pagina == 2 and filtros.estado == EstadoFabricacion.VALIDADA and filtros.urgencia
 
 
 def test_listar_rejects_page_less_than_one(api_client):
@@ -907,36 +924,25 @@ def test_listar_maps_service_domain_error(api_client):
     assert response.json() == {"detail": "Filtro inválido"}
 
 
-def test_detalle_returns_fabricacion(api_client):
-    client, service = api_client
-    entity = make_fabricacion()
-    service.obtener.return_value = entity
-
-    response = client.get(f"/fabricaciones/{entity.id}")
-
-    assert response.status_code == 200
-    assert response.json() == fabricacion_json(entity)
-    service.obtener.assert_called_once_with(entity.id)
-
-
 def test_detalle_returns_not_found_for_missing_fabricacion(api_client):
     client, service = api_client
-    entity_id = ID_ORDEN
-    service.obtener.side_effect = DomainError("Fabricación no encontrada", 404)
+    service.detalle.side_effect = DomainError("No se encontró la orden", 404)
 
-    response = client.get(f"/fabricaciones/{entity_id}")
+    response = client.get(f"/fabricaciones/{ID_ORDEN}")
 
     assert response.status_code == 404
-    assert response.json() == {"detail": "Fabricación no encontrada"}
+    assert response.json() == {"detail": "No se encontró la orden"}
+    service.detalle.assert_called_once_with(ID_ORDEN, None)
 
 
-def test_endpoints_reject_invalid_fabricacion_id(api_client):
+def test_detalle_rechaza_identificador_invalido_con_mensaje_del_backlog(api_client):
     client, service = api_client
 
     response = client.get("/fabricaciones/no-es-un-id")
 
     assert response.status_code == 422
-    service.obtener.assert_not_called()
+    assert response.json() == {"detail": "El identificador de la orden no tiene un formato válido"}
+    service.detalle.assert_not_called()
 
 
 def test_endpoint_enforces_role_permissions(api_client):
@@ -1042,4 +1048,23 @@ def test_hu03_hu04_rechazan_rol_no_autorizado(
 
     service.formula.assert_not_awaited()
     service.validar.assert_not_awaited()
+    service.iniciar.assert_not_awaited()
+@pytest.mark.parametrize("fallo", [RuntimeError("error inesperado"), None])
+def test_formula_devuelve_503_si_falla_o_devuelve_un_esquema_invalido(api_client, fallo):
+    client, service = api_client
+    service.formula.side_effect = fallo
+    service.formula.return_value = {"insumos": []}
+
+    respuesta = client.get(f"/fabricaciones/{ID_ORDEN}/formula")
+
+    assert respuesta.status_code == 503
+    assert respuesta.json() == {"detail": "El módulo de Materiales no está disponible por el momento"}
+
+
+@pytest.mark.parametrize("headers", [{}, {"Authorization": "Bearer invalido"}])
+def test_inicio_rechaza_credenciales_invalidas(api_client, headers):
+    client, service = api_client
+    app.dependency_overrides.pop(current_user, None)
+    respuesta = client.patch(f"/fabricaciones/{ID_ORDEN}/inicio", headers=headers)
+    assert (respuesta.status_code, respuesta.json()) == (401, {"detail": "Acceso no autorizado"})
     service.iniciar.assert_not_awaited()

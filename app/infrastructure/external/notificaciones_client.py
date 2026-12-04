@@ -1,4 +1,5 @@
 import os
+from collections.abc import AsyncIterator
 from datetime import UTC, datetime
 from typing import Literal
 from urllib.parse import urlsplit
@@ -9,6 +10,7 @@ from pydantic import SecretStr
 
 from app.application.schemas.notificacion_schema import (
     CondicionUrgenteCreate,
+    FiltrosNotificacionesStock,
     ItemNotificacionResponse,
     ListadoNotificacionesResponse,
 )
@@ -30,36 +32,67 @@ NOTIFICACION_STOCK_MOCK = ItemNotificacionResponse(
 
 
 class NotificacionesClient:
-    async def obtener_estado(self, notificacion_id: UUID) -> ItemNotificacionResponse | None:
+    async def obtener_estado(
+        self, notificacion_id: UUID
+    ) -> ItemNotificacionResponse | None:
         if settings.external_mode == "mock":
             return NOTIFICACION_STOCK_MOCK if notificacion_id == NOTIFICACION_STOCK_MOCK.id else None
 
         headers = self._api_key_header()
         async with httpx.AsyncClient(timeout=settings.external_timeout_seconds) as client:
-            for tipo in ("STOCK_BAJO_PRODUCTO", None):
-                params: dict[str, str | int] = {"pagina": 1, "tamano": 100}
-                if tipo is not None:
-                    params["tipo"] = tipo
-                while True:
-                    response = await client.get(
-                        f"{settings.notificaciones_base_url.rstrip('/')}/notificaciones/estado",
-                        params=params,
-                        headers=headers,
-                    )
-                    response.raise_for_status()
-                    if response.status_code != 200:
-                        raise ValueError("Notificaciones devolvió un estado inesperado")
-                    listado = ListadoNotificacionesResponse.model_validate(response.json())
-                    if listado.pagina != params["pagina"]:
-                        raise ValueError("Notificaciones devolvió una página inesperada")
-
-                    for item in listado.items:
-                        if item.id == notificacion_id and item.destino == "fabricacion":
-                            return item
-                    if listado.pagina >= listado.totalPaginas:
-                        break
-                    params["pagina"] = listado.pagina + 1
+            for filtros in ({"tipo": "STOCK_BAJO_PRODUCTO"}, {}):
+                async for item in self._iterar_estado(client, headers, filtros):
+                    if item.id == notificacion_id and item.destino == "fabricacion":
+                        return item
         return None
+
+    async def listar_bajo_stock(
+        self, filtros: FiltrosNotificacionesStock,
+    ) -> list[ItemNotificacionResponse]:
+        if settings.external_mode == "mock":
+            item = NOTIFICACION_STOCK_MOCK
+            if (
+                (filtros.leida is not None and item.leida != (filtros.leida == "true"))
+                or (filtros.desde is not None and item.fechaRegistro < filtros.desde)
+                or (filtros.hasta is not None and item.fechaRegistro > filtros.hasta)
+            ):
+                return []
+            return [item]
+
+        params = {"tipo": "STOCK_BAJO_PRODUCTO"}
+        if filtros.leida is not None:
+            params["leida"] = filtros.leida
+        if filtros.desde is not None:
+            params["desde"] = filtros.desde.isoformat()
+        if filtros.hasta is not None:
+            params["hasta"] = filtros.hasta.isoformat()
+        async with httpx.AsyncClient(timeout=settings.external_timeout_seconds) as client:
+            return [
+                item async for item in self._iterar_estado(client, self._api_key_header(), params)
+                if item.tipo == "STOCK_BAJO_PRODUCTO" and item.destino == "fabricacion"
+            ]
+
+    async def _iterar_estado(
+        self, client: httpx.AsyncClient, headers: dict[str, str], filtros: dict[str, str],
+    ) -> AsyncIterator[ItemNotificacionResponse]:
+        params: dict[str, str | int] = {**filtros, "pagina": 1, "tamano": 100}
+        while True:
+            response = await client.get(
+                f"{settings.notificaciones_base_url.rstrip('/')}/notificaciones/estado",
+                params=params,
+                headers=headers,
+            )
+            response.raise_for_status()
+            if response.status_code != 200:
+                raise ValueError("Notificaciones devolvió un estado inesperado")
+            listado = ListadoNotificacionesResponse.model_validate(response.json())
+            if listado.pagina != params["pagina"]:
+                raise ValueError("Notificaciones devolvió una página inesperada")
+            for item in listado.items:
+                yield item
+            if listado.pagina >= listado.totalPaginas:
+                break
+            params["pagina"] = listado.pagina + 1
 
     async def notificar(
         self,
@@ -99,12 +132,18 @@ class NotificacionesClient:
 
         callback_url = url or settings.fabricacion_callback_url
         self._validate_callback_url(callback_url)
+        url_registro = f"{settings.notificaciones_base_url.rstrip('/')}/notificaciones/callbacks"
+        headers = self._api_key_header()
         async with httpx.AsyncClient(timeout=settings.external_timeout_seconds) as client:
-            response = await client.put(
-                f"{settings.notificaciones_base_url.rstrip('/')}/notificaciones/callbacks",
-                headers=self._api_key_header(),
-                json={"url": callback_url},
-            )
+            if not settings.notificaciones_callback_secret.get_secret_value():
+                actual = await client.get(url_registro, headers=headers)
+                if actual.status_code != 404:
+                    actual.raise_for_status()
+                    raise RuntimeError(
+                        "Configure NOTIFICACIONES_CALLBACK_SECRET antes de actualizar el callback"
+                    )
+
+            response = await client.put(url_registro, headers=headers, json={"url": callback_url})
             response.raise_for_status()
             if response.status_code not in (200, 201):
                 raise httpx.HTTPStatusError(
@@ -122,7 +161,7 @@ class NotificacionesClient:
                     raise ValueError("Notificaciones devolvió un secreto de callback inválido")
                 settings.notificaciones_callback_secret = SecretStr(secret)
                 os.environ["NOTIFICACIONES_CALLBACK_SECRET"] = secret
-            elif not settings.notificaciones_callback_secret.get_secret_value():
+            elif response.status_code == 201 or not settings.notificaciones_callback_secret.get_secret_value():
                 raise RuntimeError(
                     "Configure NOTIFICACIONES_CALLBACK_SECRET antes de actualizar el callback"
                 )

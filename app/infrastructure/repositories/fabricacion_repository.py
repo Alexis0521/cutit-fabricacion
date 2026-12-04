@@ -1,10 +1,15 @@
-from sqlalchemy import select, update
+from collections.abc import Iterator
+from contextlib import contextmanager
+
+from sqlalchemy import case, false, func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
+from sqlalchemy.sql.elements import ColumnElement
 
 from app.core.exceptions import DomainError
 from app.domain.entities.fabricacion import Fabricacion
 from app.domain.enums.estados import EstadoFabricacion
+from app.domain.validators import FiltrosOrdenes
 from app.infrastructure.database.models import FabricacionModel, SecuenciaOrdenModel
 
 
@@ -20,10 +25,7 @@ class FabricacionRepository:
         return f"ORD-{secuencia.numero:06d}"
 
     def save(self, entity: Fabricacion) -> Fabricacion:
-        if not entity.id:
-            entity.id = self.siguiente_id()
-        model = self.db.get(FabricacionModel, entity.id)
-        data = {
+        data: dict[str, object] = {
             "referencia_material": entity.referencia_material,
             "notificacion_origen_id": entity.notificacion_origen_id,
             "tipo_producto": entity.tipo_producto,
@@ -36,6 +38,7 @@ class FabricacionRepository:
             "sincronizacion": entity.sincronizacion,
             "formula_version": entity.formula_version,
             "formula_snapshot": entity.formula_snapshot,
+            "modo_produccion": entity.modo_produccion,
             "created_at": entity.created_at,
             "started_at": entity.started_at,
             "closed_at": entity.closed_at,
@@ -46,23 +49,41 @@ class FabricacionRepository:
             "inventario_salida_pendiente": entity.inventario_salida_pendiente,
             "especificaciones": entity.especificaciones,
         }
-        if model is None:
-            model = FabricacionModel(id=entity.id, **data)
-            self.db.add(model)
-        else:
-            for key, value in data.items():
-                setattr(model, key, value)
+        if entity.id:
+            return self._actualizar(entity, data, "La orden fue actualizada por otra solicitud")
+
+        entity.id = self.siguiente_id()
+        model = FabricacionModel(id=entity.id, **data)
+        self.db.add(model)
         try:
+            self.db.flush()
+            guardada = self.to_entity(model)
             self.db.commit()
         except IntegrityError:
             self.db.rollback()
             if entity.notificacion_origen_id:
                 self.verificar_notificacion_no_registrada(entity.notificacion_origen_id)
             raise
-        self.db.refresh(model)
-        return self.to_entity(model)
+        return guardada
 
     def save_cierre(self, entity: Fabricacion) -> None:
+        self._actualizar(entity, {
+            "estado": entity.estado,
+            "sincronizacion": entity.sincronizacion,
+            "closed_at": entity.closed_at,
+            "cantidad_producida": entity.cantidad_producida,
+            "inventario_ingreso_confirmado": entity.inventario_ingreso_confirmado,
+            "inventario_salida_pendiente": entity.inventario_salida_pendiente,
+            "fecha_cierre": entity.fecha_cierre,
+            "referencia_fabricacion": entity.referencia_fabricacion,
+            "ingreso_inventario": entity.ingreso_inventario,
+            "salida_inventario": entity.salida_inventario,
+            "sync_attempts": entity.sync_attempts,
+        }, "El cierre fue actualizado por otra solicitud")
+
+    def _actualizar(
+        self, entity: Fabricacion, datos: dict[str, object], conflicto: str,
+    ) -> Fabricacion:
         revision = entity.revision_cierre
         stmt = (
             update(FabricacionModel)
@@ -70,31 +91,57 @@ class FabricacionRepository:
                 FabricacionModel.id == entity.id,
                 FabricacionModel.revision_cierre == revision,
             )
-            .values(
-                estado=entity.estado,
-                sincronizacion=entity.sincronizacion,
-                closed_at=entity.closed_at,
-                cantidad_producida=entity.cantidad_producida,
-                inventario_ingreso_confirmado=entity.inventario_ingreso_confirmado,
-                inventario_salida_pendiente=entity.inventario_salida_pendiente,
-                fecha_cierre=entity.fecha_cierre,
-                referencia_fabricacion=entity.referencia_fabricacion,
-                ingreso_inventario=entity.ingreso_inventario,
-                salida_inventario=entity.salida_inventario,
-                sync_attempts=entity.sync_attempts,
-                revision_cierre=revision + 1,
-            )
-            .returning(FabricacionModel.id)
+            .values(**datos, revision_cierre=revision + 1)
+            .returning(FabricacionModel)
         )
-        if self.db.execute(stmt).scalar_one_or_none() is None:
+        model = self.db.execute(
+            stmt, execution_options={"populate_existing": True}
+        ).scalar_one_or_none()
+        if model is None:
             self.db.rollback()
-            raise DomainError("El cierre fue actualizado por otra solicitud", 409)
+            raise DomainError(conflicto, 409)
+        guardada = self.to_entity(model)
         self.db.commit()
-        entity.revision_cierre += 1
+        entity.revision_cierre = guardada.revision_cierre
+        return guardada
+
+    @contextmanager
+    def bloquear_demanda(self, referencia_material: str) -> Iterator[None]:
+        """Serializa las altas y los cambios de cantidad con la consulta de demanda de HU09."""
+        try:
+            if self.db.get_bind().dialect.name == "postgresql":
+                clave = func.hashtextextended(f"fabricacion:demanda:{referencia_material}", 0)
+                self.db.execute(select(func.pg_advisory_xact_lock(clave)))
+            else:
+                # SQLite serializa escritores. Adquiere el bloqueo sin cambiar filas.
+                self.db.execute(update(FabricacionModel).where(false()).values(revision_cierre=0))
+            yield
+        except Exception:
+            self.db.rollback()
+            raise
 
     def get(self, fabricacion_id: str) -> Fabricacion | None:
-        model = self.db.get(FabricacionModel, fabricacion_id)
+        model = self.db.get(FabricacionModel, fabricacion_id, populate_existing=True)
         return self.to_entity(model) if model else None
+
+    def finalizar_lectura(self) -> None:
+        """Libera la sesión de lectura de la solicitud una vez materializada la captura."""
+        self.db.rollback()
+
+    def verificar_revision(self, entity: Fabricacion) -> None:
+        try:
+            revision = self.db.scalar(
+                select(FabricacionModel.revision_cierre).where(FabricacionModel.id == entity.id)
+            )
+        finally:
+            self.finalizar_lectura()
+        if revision != entity.revision_cierre:
+            raise DomainError("La orden fue actualizada por otra solicitud", 409)
+
+    def verificar_notificacion_previa(self, notificacion_id: str) -> None:
+        # Cierra la transaccion de lectura antes de consultar los servicios externos.
+        with Session(self.db.get_bind()) as consulta:
+            FabricacionRepository(consulta).verificar_notificacion_no_registrada(notificacion_id)
 
     def verificar_notificacion_no_registrada(self, notificacion_id: str) -> None:
         orden_id = self.db.scalar(
@@ -132,6 +179,64 @@ class FabricacionRepository:
 
         return self.to_entity(model) if model else None
 
+    @staticmethod
+    def _condiciones_listado(filtros: FiltrosOrdenes) -> list[ColumnElement[bool]]:
+        condiciones = []
+        if filtros.estado is not None:
+            condiciones.append(FabricacionModel.estado == filtros.estado)
+        if filtros.tipo is not None:
+            condiciones.append(FabricacionModel.tipo_producto == filtros.tipo)
+        if filtros.referencia is not None:
+            condiciones.append(FabricacionModel.referencia_material == filtros.referencia)
+        if filtros.desde is not None:
+            condiciones.append(FabricacionModel.created_at >= filtros.desde)
+        if filtros.hasta_exclusiva is not None:
+            condiciones.append(FabricacionModel.created_at < filtros.hasta_exclusiva)
+        if filtros.urgencia:
+            condiciones.append(FabricacionModel.estado.in_(
+                (EstadoFabricacion.REGISTRADA, EstadoFabricacion.VALIDADA)
+            ))
+        return condiciones
+
+    def referencias_para_urgencia(self, filtros: FiltrosOrdenes) -> list[str]:
+        consulta = (
+            select(FabricacionModel.referencia_material)
+            .where(*self._condiciones_listado(filtros))
+            .distinct()
+            .order_by(FabricacionModel.referencia_material)
+        )
+        # Finaliza la transaccion de lectura antes de consultar Inventario.
+        with self.db.begin():
+            return list(self.db.scalars(consulta))
+
+    def listar_resumen(
+        self, filtros: FiltrosOrdenes, offset: int, limite: int,
+        prioridad: dict[str, int] | None = None,
+    ) -> tuple[list[dict], int]:
+        condiciones = self._condiciones_listado(filtros)
+        if prioridad is not None:
+            condiciones.append(FabricacionModel.referencia_material.in_(prioridad))
+        total = self.db.scalar(
+            select(func.count()).select_from(FabricacionModel).where(*condiciones)
+        ) or 0
+        if offset >= total:
+            return [], total
+
+        consulta = select(
+            FabricacionModel.id,
+            FabricacionModel.tipo_producto.label("tipoProducto"),
+            FabricacionModel.referencia_material.label("referenciaProducto"),
+            FabricacionModel.cantidad,
+            FabricacionModel.estado,
+            FabricacionModel.created_at.label("fechaRegistro"),
+        ).where(*condiciones)
+        if prioridad is not None:
+            consulta = consulta.order_by(case(prioridad, value=FabricacionModel.referencia_material))
+        consulta = consulta.order_by(
+            FabricacionModel.created_at.desc(), FabricacionModel.id.desc(),
+        ).offset(offset).limit(limite)
+        return [dict(fila) for fila in self.db.execute(consulta).mappings()], total
+
     def list(self, offset: int, limit: int, estado: str | None = None) -> list[Fabricacion]:
         stmt = select(FabricacionModel)
         if estado:
@@ -157,6 +262,7 @@ class FabricacionRepository:
         entity.sincronizacion = model.sincronizacion
         entity.formula_version = model.formula_version
         entity.formula_snapshot = model.formula_snapshot
+        entity.modo_produccion = model.modo_produccion
         entity.created_at = model.created_at
         entity.started_at = model.started_at
         entity.closed_at = model.closed_at

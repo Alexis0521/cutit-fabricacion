@@ -2,8 +2,9 @@ import hashlib
 import hmac
 import re
 from datetime import UTC, datetime, timedelta
+from typing import Annotated
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response
 from pydantic import ValidationError
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -13,8 +14,15 @@ from app.application.schemas.fabricacion_schema import (
     FabricacionRegistrada,
     NotificacionFabricacionRequest,
 )
-from app.application.schemas.notificacion_schema import NotificacionCallback
-from app.application.services.fabricacion_service import FabricacionService
+from app.application.schemas.notificacion_schema import (
+    FiltrosNotificacionesStock,
+    NotificacionCallback,
+    NotificacionesStockListado,
+)
+from app.application.services.fabricacion_service import (
+    MSG_NOTIFICACIONES_NO_DISPONIBLE,
+    FabricacionService,
+)
 from app.core.config import settings
 from app.core.exceptions import DomainError
 from app.core.security import require_roles
@@ -23,6 +31,20 @@ from app.infrastructure.database.models import NotificacionCallbackModel
 
 router = APIRouter(tags=["Notificaciones"])
 _HEX_SHA256 = re.compile(r"^[0-9a-fA-F]{64}$")
+
+
+@router.get("/fabricaciones/notificaciones/stock-bajo", response_model=NotificacionesStockListado)
+async def listar_notificaciones_stock(
+    filtros: Annotated[FiltrosNotificacionesStock, Query()],
+    service: FabricacionService = Depends(get_fabricacion_service),
+    _: dict = Depends(require_roles("GERENTE_FABRICACION")),
+) -> NotificacionesStockListado:
+    try:
+        return await service.listar_notificaciones_stock(filtros)
+    except DomainError:
+        raise
+    except Exception as exc:
+        raise DomainError(MSG_NOTIFICACIONES_NO_DISPONIBLE, 503) from exc
 
 
 @router.post("/fabricaciones/desde-notificacion", status_code=201)

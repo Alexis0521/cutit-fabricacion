@@ -6,7 +6,7 @@ repositorio en memoria y el módulo de Inventario simulado mediante `httpx.MockT
 
 import copy
 import json
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from unittest.mock import Mock
 
 import httpx
@@ -116,7 +116,9 @@ class InventarioSimulado:
             else:
                 rechazadas.append(f"Línea {indice}: existencias insuficientes")
         if len(rechazadas) == len(cuerpo["lineas"]):
-            return httpx.Response(400, json={"codigo": 400, "mensaje": "Todas rechazadas"})
+            return httpx.Response(400, json={
+                "codigo": 400, "mensaje": "Todas rechazadas", "lineasRechazadas": rechazadas,
+            })
         return httpx.Response(201, json={"mensaje": "Salida registrada", "lineasRechazadas": rechazadas})
 
     def a(self, ruta: str) -> list[httpx.Request]:
@@ -149,6 +151,7 @@ def entorno(monkeypatch):
 
     monkeypatch.setattr(service_module, "FabricacionRepository", lambda _: repo)
     monkeypatch.setattr(service_module, "_hoy", lambda: HOY)
+    monkeypatch.setattr(service_module, "_hoy_inventario", lambda: HOY)
     monkeypatch.setattr(settings, "external_mode", "http")
     monkeypatch.setattr(settings, "inventario_api_key", SecretStr("clave-de-prueba"))
     monkeypatch.setattr(settings, "inventario_producto_por_referencia", {})
@@ -174,7 +177,8 @@ def entorno(monkeypatch):
 
 def token(role: str = "FABRICANTE") -> dict[str, str]:
     codificado = jwt.encode(
-        {"sub": "fab-1", "role": role}, settings.jwt_secret, algorithm=settings.jwt_algorithm
+        {"sub": "fab-1", "role": role, "exp": datetime.now(UTC) + timedelta(minutes=5)},
+        settings.jwt_secret.get_secret_value(), algorithm=settings.jwt_algorithm,
     )
     return {"Authorization": f"Bearer {codificado}"}
 
@@ -191,6 +195,7 @@ def sembrar(
         id=ID_ORDEN,
         estado=estado,
         fabricante_id="fab-1",
+        modo_produccion="http",
         insumos_terceros=insumos_terceros or [],
         formula_snapshot={
             "estado": "APROBADA",
@@ -745,3 +750,197 @@ def test_fecha_de_registro_es_la_del_servidor(entorno):
     registro = repo.ordenes[ID_ORDEN].closed_at
     assert registro is not None
     assert registro >= antes
+
+@pytest.mark.parametrize("ruta", [INGRESO, SALIDA])
+def test_respuesta_perdida_despues_de_aplicar_movimiento_no_permite_reenvio(entorno, ruta):
+    cliente, repo, inventario = entorno
+    sembrar(repo)
+
+    def aplicar_y_perder_respuesta(request):
+        if request.url.path == ruta:
+            aplicar = inventario._ingreso if ruta == INGRESO else inventario._salida
+            assert aplicar(json.loads(request.read())).status_code == 201
+            raise httpx.ReadTimeout("El movimiento se aplico", request=request)
+
+    inventario.fallo = aplicar_y_perder_respuesta
+    assert cerrar(cliente).json()["sincronizacion"] == "No Sincronizado"
+    inventario.recuperarse()
+    assert sincronizar(cliente).status_code == 503
+    orden = repo.ordenes[ID_ORDEN]
+    evidencia = orden.ingreso_inventario if ruta == INGRESO else orden.salida_inventario
+    assert evidencia["estado"] == "incierto"
+    assert evidencia["intentos"][-1]["error"] == "ReadTimeout"
+    assert orden.sync_attempts == 1
+    assert len(inventario.a(INGRESO)) == 1
+    assert len(inventario.a(SALIDA)) == (1 if ruta == SALIDA else 0)
+    assert inventario.existencias["PT-00001"] == 20
+    assert inventario.existencias["MP-00001"] == (950 if ruta == SALIDA else 1000)
+
+
+def test_cierre_historico_con_fecha_y_referencia_sin_movimientos_no_se_reenvia(entorno):
+    cliente, repo, inventario = entorno
+    orden = sembrar(repo, EstadoFabricacion.CERRADA)
+    orden.fecha_cierre = HOY
+    orden.referencia_fabricacion = ID_ORDEN
+    orden.cantidad_producida = orden.cantidad
+    orden.sincronizacion = EstadoSincronizacion.NO_SINCRONIZADO
+    repo.save(orden)
+
+    respuesta = sincronizar(cliente)
+    assert respuesta.status_code == 503
+    assert respuesta.json()["detail"] == MSG_INVENTARIO_CAIDO
+    assert "conciliaci" in respuesta.json()["motivo"]
+    assert not inventario.peticiones
+    assert repo.ordenes[ID_ORDEN].sync_attempts == 0
+
+
+def test_rechazo_explicito_conserva_evidencia_tras_resincronizar(entorno):
+    cliente, repo, inventario = entorno
+    sembrar(repo)
+    inventario.existencias["MP-00002"] = 0
+    assert cerrar(cliente).json()["sincronizacion"] == "No Sincronizado"
+    salida = repo.ordenes[ID_ORDEN].salida_inventario
+    assert salida["estado"] == "rechazado"
+    assert salida["intentos"][0]["confirmadas"] == [{"codigo": "MP-00001", "cantidad": "50"}]
+    assert salida["intentos"][0]["rechazadas"] == [{"codigo": "MP-00002", "cantidad": "20"}]
+    inventario.existencias["MP-00002"] = 100
+
+    assert sincronizar(cliente).status_code == 200
+    salida = repo.ordenes[ID_ORDEN].salida_inventario
+    assert salida["estado"] == "confirmado"
+    assert salida["intentos"][0]["lineasRechazadas"] == ["Línea 2: existencias insuficientes"]
+    assert salida["intentos"][1]["lineas"] == salida["intentos"][0]["rechazadas"]
+    assert len(inventario.a(INGRESO)) == 1
+    assert inventario.existencias["MP-00001"] == 950
+
+
+def test_reintento_en_modo_distinto_no_reinterpreta_confirmaciones(entorno, monkeypatch):
+    cliente, repo, inventario = entorno
+    sembrar(repo)
+    inventario.existencias["MP-00002"] = 0
+    assert cerrar(cliente).json()["sincronizacion"] == "No Sincronizado"
+    monkeypatch.setattr(settings, "external_mode", "mock")
+
+    assert sincronizar(cliente).status_code == 503
+    assert repo.ordenes[ID_ORDEN].sync_attempts == 1
+    assert repo.ordenes[ID_ORDEN].salida_inventario["estado"] == "rechazado"
+    assert len(inventario.a(SALIDA)) == 1
+
+
+@pytest.mark.parametrize(("status", "cuerpo", "error"), [
+    (503, {}, "HTTPStatusError"),
+    (201, {"lineasRechazadas": ["No se identifica la linea"]}, "ValueError"),
+])
+def test_salida_sin_confirmacion_conserva_el_lote_y_no_reenvia(entorno, status, cuerpo, error):
+    cliente, repo, inventario = entorno
+    sembrar(repo)
+    inventario.fallo = lambda request: (
+        httpx.Response(status, json=cuerpo) if request.url.path == SALIDA else None
+    )
+    assert cerrar(cliente).json()["sincronizacion"] == "No Sincronizado"
+    inventario.recuperarse()
+    assert sincronizar(cliente).status_code == 503
+
+    orden = repo.ordenes[ID_ORDEN]
+    intento = orden.salida_inventario["intentos"][-1]
+    assert intento["estado"] == "incierto"
+    assert intento["lineas"] == inventario.cuerpo(SALIDA)["lineas"]
+    assert intento["error"] == error
+    if status == 503:
+        assert intento["codigoHttp"] == 503
+    assert len(inventario.a(INGRESO)) == len(inventario.a(SALIDA)) == 1
+
+
+@pytest.mark.parametrize("modo", [None, "mock"])
+def test_http_bloquea_cierre_sin_evidencia_de_produccion_http(entorno, modo):
+    cliente, repo, inventario = entorno
+    orden = sembrar(repo)
+    orden.modo_produccion = modo
+    repo.save(orden)
+    respuesta = cerrar(cliente)
+    assert respuesta.status_code == 409
+    assert "conciliaci" in respuesta.json()["detail"]
+    assert repo.get(ID_ORDEN).estado == EstadoFabricacion.EN_PROCESO
+    assert not inventario.peticiones
+
+
+@pytest.mark.parametrize("modo", [None, "mock"])
+def test_http_bloquea_reintento_sin_evidencia_de_produccion_http(entorno, modo):
+    cliente, repo, inventario = entorno
+    sembrar_no_sincronizada(entorno)
+    orden = repo.get(ID_ORDEN)
+    orden.modo_produccion = modo
+    repo.save(orden)
+    inventario.recuperarse()
+    respuesta = sincronizar(cliente)
+    assert respuesta.status_code == 503
+    assert "conciliaci" in respuesta.json()["motivo"]
+    assert repo.get(ID_ORDEN).sync_attempts == 1
+    assert not inventario.peticiones
+
+
+@pytest.mark.parametrize("antiguedad", [30, 31, -1])
+def test_ventana_de_ingreso_se_evalua_en_bogota_sin_impedir_cierre_local(entorno, antiguedad, monkeypatch):
+    cliente, repo, inventario = entorno
+    sembrar(repo)
+    fecha = HOY - timedelta(days=antiguedad)
+    monkeypatch.setattr(service_module, "_hoy", lambda: max(fecha, HOY))
+    respuesta = cerrar(cliente, {**CIERRE_OK, "fechaCierre": fecha.isoformat()})
+    assert respuesta.status_code == 200
+    guardada = repo.ordenes[ID_ORDEN]
+    assert guardada.estado == EstadoFabricacion.CERRADA
+    assert guardada.fecha_cierre == fecha
+    if antiguedad == 30:
+        assert guardada.sincronizacion == EstadoSincronizacion.SINCRONIZADO
+        assert inventario.cuerpo(INGRESO)["fecha"] == fecha.strftime("%d/%m/%Y")
+    else:
+        assert guardada.sincronizacion == EstadoSincronizacion.NO_SINCRONIZADO
+        assert "ventana" in guardada.ingreso_inventario["preparacion"]["motivo"]
+        assert not inventario.peticiones
+
+
+def test_reintento_de_salida_con_ingreso_confirmado_respeta_fecha_original(entorno, monkeypatch):
+    cliente, repo, inventario = entorno
+    sembrar(repo)
+    inventario.existencias["MP-00002"] = 0
+    assert cerrar(cliente).json()["sincronizacion"] == "No Sincronizado"
+    monkeypatch.setattr(service_module, "_hoy_inventario", lambda: HOY + timedelta(days=31))
+    inventario.existencias["MP-00002"] = 100
+    assert sincronizar(cliente).status_code == 200
+    assert len(inventario.a(INGRESO)) == 1
+    assert inventario.cuerpo(SALIDA, 1)["fecha"] == HOY.strftime("%d/%m/%Y")
+
+
+@pytest.mark.parametrize("fase", ["consulta", "ingreso", "salida"])
+def test_429_preserva_retry_after_y_no_dispara_reintentos_de_escritura(entorno, fase):
+    cliente, repo, inventario = entorno
+    sembrar(repo)
+
+    def limitar(request):
+        if (
+            (fase == "consulta" and request.method == "GET")
+            or (fase == "ingreso" and request.url.path == INGRESO)
+            or (fase == "salida" and request.url.path == SALIDA)
+        ):
+            return httpx.Response(429, headers={"Retry-After": "30"})
+        return None
+
+    inventario.fallo = limitar
+    assert cerrar(cliente).json()["sincronizacion"] == "No Sincronizado"
+    orden = repo.ordenes[ID_ORDEN]
+    if fase == "consulta":
+        evidencia = orden.ingreso_inventario["preparacion"]
+    else:
+        movimiento = orden.ingreso_inventario if fase == "ingreso" else orden.salida_inventario
+        assert movimiento["estado"] == "incierto"
+        evidencia = movimiento["intentos"][-1]
+    assert evidencia["codigoHttp"] == 429
+    assert evidencia["retryAfter"] == "30"
+    inventario.recuperarse()
+    peticiones_antes = len(inventario.peticiones)
+    reintento = sincronizar(cliente)
+    if fase == "consulta":
+        assert reintento.status_code == 200
+    else:
+        assert reintento.status_code == 503
+        assert len(inventario.peticiones) == peticiones_antes

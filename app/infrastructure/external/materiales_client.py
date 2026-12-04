@@ -40,7 +40,7 @@ class MaterialesClient:
         if settings.external_mode == "mock":
             return {
                 "estado": "APROBADA",
-                "version": "1.0",
+                "version": 1,
                 "items": [
                     {
                         "codigo": "ACERO",

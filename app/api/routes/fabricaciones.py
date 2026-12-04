@@ -1,3 +1,4 @@
+import re
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Query
@@ -6,8 +7,11 @@ from fastapi.responses import JSONResponse
 from app.api.dependencies import get_fabricacion_service
 from app.application.schemas.fabricacion_schema import (
     CierreResult,
+    ConsultaFabricaciones,
     FabricacionCierre,
     FabricacionCreate,
+    FabricacionDetalle,
+    FabricacionesListado,
     FabricacionRead,
     FabricacionRegistrada,
     FabricacionUpdate,
@@ -17,24 +21,23 @@ from app.application.schemas.fabricacion_schema import (
     ValidacionError,
     ValidacionResult,
 )
-from app.application.services.fabricacion_service import FabricacionService
+from app.application.services.fabricacion_service import (
+    MSG_MATERIALES_NO_DISPONIBLE,
+    FabricacionService,
+)
+from app.core.config import settings
 from app.core.exceptions import DomainError
 from app.core.security import require_roles
-from app.domain.entities.fabricacion import Fabricacion
 from app.domain.enums.estados import EstadoSincronizacion
 
 router = APIRouter(prefix="/fabricaciones", tags=["Fabricaciones"])
 
-OrdenId = Annotated[
-    str,
-    Path(
-        pattern=(
-            r"^(?:ORD-\d{6,}|[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-"
-            r"[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$"
-        ),
-        description="Ej.: ORD-000123",
-    ),
-]
+PATRON_ORDEN_ID = (
+    r"^(?:ORD-\d{6,}|[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-"
+    r"[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$"
+)
+OrdenId = Annotated[str, Path(pattern=PATRON_ORDEN_ID, description="Ej.: ORD-000123")]
+
 
 # Para cierre/sincronización un id que no existe (aunque no tenga el formato ORD-nnnnnn)
 # debe responder 404 "No se encontró la orden", no un 422 de formato.
@@ -87,14 +90,14 @@ async def registrar(
 @router.patch("/{fabricacion_id}", response_model=ModificacionResult)
 def modificar(
     fabricacion_id: OrdenId,
-    data: FabricacionUpdate,
+    data: FabricacionUpdate | None = None,
     service: FabricacionService = Depends(get_fabricacion_service),
     _: dict = Depends(
         require_roles("FABRICANTE", "GERENTE_FABRICACION")
     ),
 ) -> ModificacionResult:
     try:
-        fabricacion = service.modificar(fabricacion_id, data)
+        fabricacion = service.modificar(fabricacion_id, data if data is not None else FabricacionUpdate())
 
     except DomainError:
         raise
@@ -185,8 +188,14 @@ async def iniciar(
 async def formula(
     fabricacion_id: OrdenId,
     service: FabricacionService = Depends(get_fabricacion_service),
-    _: dict = Depends(require_roles("FABRICANTE", "GERENTE_FABRICACION", "ENCARGADO_ENSAMBLAJE")),) -> dict:
-    return await service.formula(fabricacion_id)
+    _: dict = Depends(require_roles("FABRICANTE", "GERENTE_FABRICACION", "ENCARGADO_ENSAMBLAJE")),
+) -> FormulaRead:
+    try:
+        return FormulaRead.model_validate(await service.formula(fabricacion_id))
+    except DomainError:
+        raise
+    except Exception as exc:
+        raise DomainError(MSG_MATERIALES_NO_DISPONIBLE, 503) from exc
 
 
 @router.post(
@@ -245,16 +254,33 @@ async def sincronizar(
     )
 
 
-@router.get("", response_model=list[FabricacionRead])
-async def listar(page: int = Query(default=1, ge=1), estado: str | None = None,
-                 modo: str | None = None,
-                 service: FabricacionService = Depends(get_fabricacion_service),
-                 _: dict = Depends(require_roles("FABRICANTE", "GERENTE_FABRICACION", "ENCARGADO_ENSAMBLAJE"))) -> list[Fabricacion]:
-    # modo=urgencia se deja como listado normal hasta disponer del contrato de existencias de producto terminado.
-    return service.listar(page, estado)
+@router.get("", response_model=FabricacionesListado)
+async def listar(
+    consulta: Annotated[ConsultaFabricaciones, Query()],
+    service: FabricacionService = Depends(get_fabricacion_service),
+    _: dict = Depends(require_roles("FABRICANTE", "GERENTE_FABRICACION")),
+) -> FabricacionesListado:
+    try:
+        pagina, filtros = consulta.validar_filtros(settings.utc_offset_hours)
+        return await service.listar(pagina, filtros)
+    except DomainError:
+        raise
+    except Exception as exc:
+        raise DomainError(MSG_ERROR_INESPERADO, 500) from exc
 
 
-@router.get("/{fabricacion_id}", response_model=FabricacionRead)
-async def detalle(fabricacion_id: OrdenId, service: FabricacionService = Depends(get_fabricacion_service),
-                  _: dict = Depends(require_roles("FABRICANTE", "GERENTE_FABRICACION", "ENCARGADO_ENSAMBLAJE"))) -> Fabricacion:
-    return service.obtener(fabricacion_id)
+@router.get("/{fabricacion_id}", response_model=FabricacionDetalle)
+async def detalle(
+    fabricacion_id: str,
+    tipo_insumo: Annotated[str | None, Query(alias="tipoInsumo")] = None,
+    service: FabricacionService = Depends(get_fabricacion_service),
+    _: dict = Depends(require_roles("FABRICANTE", "GERENTE_FABRICACION", "ENCARGADO_ENSAMBLAJE")),
+) -> FabricacionDetalle:
+    if not re.fullmatch(PATRON_ORDEN_ID, fabricacion_id):
+        raise DomainError("El identificador de la orden no tiene un formato válido", 422)
+    try:
+        return service.detalle(fabricacion_id, tipo_insumo)
+    except DomainError:
+        raise
+    except Exception as exc:
+        raise DomainError(MSG_ERROR_INESPERADO, 500) from exc

@@ -1,12 +1,14 @@
+from typing import Literal
+
 from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class Settings(BaseSettings):
-    model_config = SettingsConfigDict(env_file=".env", extra="ignore")
+    model_config = SettingsConfigDict(env_file=".env", extra="ignore", hide_input_in_errors=True)
 
-    database_url: str
-    jwt_secret: str
+    database_url: str = Field(repr=False)
+    jwt_secret: SecretStr = Field(min_length=1)
     jwt_algorithm: str = "HS256"
     materiales_base_url: str
     materiales_api_key: SecretStr = SecretStr("")
@@ -19,8 +21,8 @@ class Settings(BaseSettings):
     notificaciones_base_url: str
     external_timeout_seconds: float = 5
     utc_offset_hours: int = Field(default=-5, ge=-23, le=23)
-    external_mode: str = "mock"
-    callback_api_key: str
+    external_mode: Literal["mock", "http"] = "mock"
+    callback_api_key: SecretStr
     notificaciones_api_key: SecretStr = SecretStr("")
     notificaciones_callback_secret: SecretStr = SecretStr("")
     fabricacion_callback_url: str = ""
