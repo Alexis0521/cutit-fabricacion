@@ -1,4 +1,5 @@
 import os
+from datetime import datetime
 from typing import Literal
 from urllib.parse import quote, urlsplit
 
@@ -10,6 +11,90 @@ from app.core.config import settings
 
 
 class NotificacionesClient:
+    async def consultar_bajo_stock(
+        self,
+        leida: bool | None = None,
+        desde: datetime | None = None,
+        hasta: datetime | None = None,
+    ) -> list[dict]:
+        if settings.external_mode == "mock":
+            return []
+
+        params: dict[str, str | int] = {
+            "tipo": "STOCK_BAJO_PRODUCTO",
+            "pagina": 1,
+            "tamano": 100,
+        }
+
+        if leida is not None:
+            params["leida"] = str(leida).lower()
+
+        if desde is not None:
+            params["desde"] = desde.isoformat()
+
+        if hasta is not None:
+            params["hasta"] = hasta.isoformat()
+
+        notificaciones: list[dict] = []
+        pagina = 1
+
+        async with httpx.AsyncClient(
+            timeout=settings.external_timeout_seconds
+        ) as client:
+            while True:
+                params["pagina"] = pagina
+
+                response = await client.get(
+                    f"{settings.notificaciones_base_url.rstrip('/')}"
+                    "/notificaciones/estado",
+                    headers=self._api_key_header(),
+                    params=params,
+                )
+
+                response.raise_for_status()
+
+                if response.status_code != 200:
+                    raise httpx.HTTPStatusError(
+                        "Notificaciones devolvió un estado inesperado",
+                        request=response.request,
+                        response=response,
+                    )
+
+                resultado = response.json()
+
+                if not isinstance(resultado, dict):
+                    raise TypeError(
+                        "Notificaciones devolvió una respuesta inválida"
+                    )
+
+                items = resultado.get("items")
+                total_paginas = resultado.get("totalPaginas")
+                pagina_actual = resultado.get("pagina")
+
+                if (
+                    not isinstance(items, list)
+                    or any(
+                        not isinstance(item, dict)
+                        for item in items
+                    )
+                    or type(total_paginas) is not int
+                    or total_paginas < 0
+                    or type(pagina_actual) is not int
+                    or pagina_actual != pagina
+                ):
+                    raise ValueError(
+                        "Notificaciones devolvió un listado inválido"
+                    )
+
+                notificaciones.extend(items)
+
+                if pagina >= total_paginas:
+                    break
+
+                pagina += 1
+
+        return notificaciones
+
     async def obtener_estado(self, notificacion_id: str) -> dict[str, object] | None:
         if settings.external_mode == "mock":
             return None

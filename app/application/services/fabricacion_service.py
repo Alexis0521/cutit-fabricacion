@@ -3,6 +3,7 @@ import re
 from base64 import urlsafe_b64encode
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
+from fractions import Fraction
 from uuid import UUID
 
 import httpx
@@ -55,6 +56,167 @@ class FabricacionService:
         self.materiales = MaterialesClient()
         self.inventario = InventarioClient()
         self.notificaciones = NotificacionesClient()
+
+    async def consultar_notificaciones_bajo_stock(
+        self,
+        leida: bool | None = None,
+        desde: datetime | None = None,
+        hasta: datetime | None = None,
+    ) -> dict:
+
+        for fecha in (desde, hasta):
+            if fecha is not None and (
+                fecha.tzinfo is None
+                or fecha.utcoffset() != timedelta(0)
+            ):
+                raise DomainError(
+                    "Las fechas deben estar en formato UTC",
+                    422,
+                )
+
+        if desde is not None and hasta is not None and desde > hasta:
+            raise DomainError(
+                "La fecha de inicio no puede ser posterior a la fecha de fin",
+                422,
+            )
+
+        try:
+            notificaciones = await self.notificaciones.consultar_bajo_stock(
+                leida=leida,
+                desde=desde,
+                hasta=hasta,
+            )
+
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code == 401:
+                raise DomainError("Acceso denegado", 401) from exc
+
+            if exc.response.status_code == 422:
+                raise DomainError(
+                    "Los datos enviados no cumplen las reglas establecidas",
+                    422,
+                ) from exc
+
+            raise DomainError(
+                MSG_NOTIFICACIONES_NO_DISPONIBLE,
+                503,
+            ) from exc
+
+        except Exception as exc:
+            raise DomainError(
+                MSG_NOTIFICACIONES_NO_DISPONIBLE,
+                503,
+            ) from exc
+
+        try:
+            items = []
+
+            for item in notificaciones:
+                if (
+                    item.get("tipo") != "STOCK_BAJO_PRODUCTO"
+                    or item.get("destino") != "fabricacion"
+                ):
+                    continue
+
+                actual = item.get("stockActual")
+                minimo = item.get("stockMinimo")
+
+                if (
+                    type(actual) is not int
+                    or type(minimo) is not int
+                    or actual < 0
+                    or minimo < 0
+                ):
+                    raise ValueError("Datos de stock inválidos")
+
+                UUID(str(item["id"]))
+
+                if (
+                    not isinstance(item["productoId"], str)
+                    or not item["productoId"].strip()
+                    or not isinstance(item["nombre"], str)
+                    or not item["nombre"].strip()
+                    or type(item["leida"]) is not bool
+                ):
+                    raise ValueError("Datos de notificación inválidos")
+
+                fecha = datetime.fromisoformat(
+                    item["fechaRegistro"]
+                )
+
+                if fecha.utcoffset() != timedelta(0):
+                    raise ValueError("Fecha de registro inválida")
+
+                items.append({
+                    "id": item["id"],
+                    "productoId": item["productoId"],
+                    "nombre": item["nombre"],
+                    "stockActual": actual,
+                    "stockMinimo": minimo,
+                    "fechaRegistro": item["fechaRegistro"],
+                    "leida": item["leida"],
+                })
+
+            items.sort(
+                key=lambda item: (
+                    item["stockMinimo"] == 0,
+                    Fraction(
+                        item["stockActual"],
+                        item["stockMinimo"],
+                    )
+                    if item["stockMinimo"] > 0
+                    else Fraction(0),
+                )
+            )
+
+            return {"items": items}
+
+        except (KeyError, TypeError, ValueError) as exc:
+            raise DomainError(
+                MSG_NOTIFICACIONES_NO_DISPONIBLE,
+                503,
+            ) from exc
+
+
+    async def marcar_notificacion_leida(
+        self, notificacion_id: UUID
+    ) -> dict:
+
+        try:
+            await self.notificaciones.marcar_como_leida(
+                str(notificacion_id)
+            )
+
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code == 401:
+                raise DomainError("Acceso denegado", 401) from exc
+
+            if exc.response.status_code == 404:
+                raise DomainError(
+                    "Notificación no encontrada",
+                    404,
+                ) from exc
+
+            if exc.response.status_code == 422:
+                raise DomainError(
+                    "Los datos enviados no cumplen las reglas establecidas",
+                    422,
+                ) from exc
+
+            raise DomainError(
+                MSG_NOTIFICACIONES_NO_DISPONIBLE,
+                503,
+            ) from exc
+
+        except Exception as exc:
+            raise DomainError(
+                MSG_NOTIFICACIONES_NO_DISPONIBLE,
+                503,
+            ) from exc
+
+        return {
+            "mensaje": "Notificación marcada como leída"
+        }
 
     async def _obtener_datos_desde_notificacion(
         self, notificacion_id: UUID
