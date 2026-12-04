@@ -1,71 +1,65 @@
 import os
+from datetime import UTC, datetime
 from typing import Literal
-from urllib.parse import quote, urlsplit
+from urllib.parse import urlsplit
+from uuid import UUID
 
 import httpx
 from pydantic import SecretStr
 
-from app.application.schemas.notificacion_schema import CondicionUrgenteCreate
+from app.application.schemas.notificacion_schema import (
+    CondicionUrgenteCreate,
+    ItemNotificacionResponse,
+    ListadoNotificacionesResponse,
+)
 from app.core.config import settings
+
+NOTIFICACION_STOCK_MOCK = ItemNotificacionResponse(
+    id=UUID("123e4567-e89b-42d3-a456-426614174000"),
+    tipo="STOCK_BAJO_PRODUCTO",
+    destino="fabricacion",
+    mensaje="Stock bajo de Cadena diamantada",
+    fechaRegistro=datetime(2026, 12, 1, 15, 30, tzinfo=UTC),
+    estado="publicada",
+    leida=False,
+    productoId="PT-00001",
+    nombre="Cadena diamantada",
+    stockActual=2,
+    stockMinimo=10,
+)
 
 
 class NotificacionesClient:
-    async def obtener_estado(self, notificacion_id: str) -> dict[str, object] | None:
+    async def obtener_estado(self, notificacion_id: UUID) -> ItemNotificacionResponse | None:
         if settings.external_mode == "mock":
-            return None
+            return NOTIFICACION_STOCK_MOCK if notificacion_id == NOTIFICACION_STOCK_MOCK.id else None
 
-        notification_id = quote(notificacion_id, safe="")
+        headers = self._api_key_header()
         async with httpx.AsyncClient(timeout=settings.external_timeout_seconds) as client:
-            response = await client.get(
-                f"{settings.notificaciones_base_url.rstrip('/')}/notificaciones/estado/{notification_id}",
-                headers=self._api_key_header(),
-            )
-            response.raise_for_status()
-            if response.status_code != 200:
-                raise httpx.HTTPStatusError(
-                    "Notificaciones devolvió un estado inesperado",
-                    request=response.request,
-                    response=response,
-                )
-            result = response.json()
-            if not isinstance(result, dict):
-                raise TypeError("Notificaciones devolvió una respuesta inválida")
-            return result
+            for tipo in ("STOCK_BAJO_PRODUCTO", None):
+                params: dict[str, str | int] = {"pagina": 1, "tamano": 100}
+                if tipo is not None:
+                    params["tipo"] = tipo
+                while True:
+                    response = await client.get(
+                        f"{settings.notificaciones_base_url.rstrip('/')}/notificaciones/estado",
+                        params=params,
+                        headers=headers,
+                    )
+                    response.raise_for_status()
+                    if response.status_code != 200:
+                        raise ValueError("Notificaciones devolvió un estado inesperado")
+                    listado = ListadoNotificacionesResponse.model_validate(response.json())
+                    if listado.pagina != params["pagina"]:
+                        raise ValueError("Notificaciones devolvió una página inesperada")
 
-    async def marcar_como_leida(
-        self, notificacion_id: str
-    ) -> dict[str, object] | None:
-        if settings.external_mode == "mock":
-            return None
-
-        notification_id = quote(notificacion_id, safe="")
-
-        async with httpx.AsyncClient(
-            timeout=settings.external_timeout_seconds
-        ) as client:
-            response = await client.patch(
-                f"{settings.notificaciones_base_url.rstrip('/')}"
-                f"/notificaciones/estado/{notification_id}/leida",
-                headers=self._api_key_header(),
-            )
-
-            response.raise_for_status()
-
-            if response.status_code != 200:
-                raise httpx.HTTPStatusError(
-                    "Notificaciones devolvió un estado inesperado",
-                    request=response.request,
-                    response=response,
-                )
-
-            result = response.json()
-
-            if not isinstance(result, dict):
-                raise TypeError(
-                    "Notificaciones devolvió una respuesta inválida"
-                )
-
-            return result
+                    for item in listado.items:
+                        if item.id == notificacion_id and item.destino == "fabricacion":
+                            return item
+                    if listado.pagina >= listado.totalPaginas:
+                        break
+                    params["pagina"] = listado.pagina + 1
+        return None
 
     async def notificar(
         self,

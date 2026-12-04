@@ -14,9 +14,13 @@ from app.infrastructure.database.connection import Base
 
 class FabricacionModel(Base):
     __tablename__ = "fabricaciones"
-    __table_args__ = (UniqueConstraint("referencia_fabricacion", name="uq_fabricaciones_referencia"),)
+    __table_args__ = (
+        UniqueConstraint("referencia_fabricacion", name="uq_fabricaciones_referencia"),
+        UniqueConstraint("notificacion_origen_id", name="uq_fabricaciones_notificacion_origen"),
+    )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    notificacion_origen_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
     referencia_material: Mapped[str] = mapped_column(String(100), nullable=False)
     tipo_producto: Mapped[TipoProducto] = mapped_column(SAEnum(TipoProducto), nullable=False)
     cantidad: Mapped[int] = mapped_column(Integer, nullable=False)
