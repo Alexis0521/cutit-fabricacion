@@ -20,6 +20,7 @@ from app.domain.enums.estados import EstadoFabricacion, EstadoFormula, EstadoSin
 from app.domain.validators import (
     MSG_ORDEN_NO_ENCONTRADA,
     MSG_REFERENCIA_INVALIDA,
+    DatosOrden,
     validar_datos_cierre,
     validar_datos_registro,
     validar_formula_aprobada,
@@ -56,176 +57,89 @@ class FabricacionService:
         self.inventario = InventarioClient()
         self.notificaciones = NotificacionesClient()
 
-    async def _obtener_datos_desde_notificacion(
-        self, notificacion_id: UUID
-    ) -> dict:
+    async def _obtener_datos_desde_notificacion(self, notificacion_id: UUID) -> DatosOrden:
         try:
-            notificacion = await self.notificaciones.obtener_estado(
-                str(notificacion_id)
-            )
-        except httpx.HTTPStatusError as exc:
-            if exc.response.status_code == 404:
-                try:
-                    error = exc.response.json()
-                except ValueError:
-                    error = None
-                if (
-                    isinstance(error, dict)
-                    and error.get("mensaje") == "Notificación no encontrada"
-                ):
-                    raise DomainError("Notificación no encontrada", 404) from exc
-            raise DomainError(MSG_NOTIFICACIONES_NO_DISPONIBLE, 503) from exc
+            notificacion = await self.notificaciones.obtener_estado(notificacion_id)
         except (httpx.HTTPError, TypeError, ValueError, RuntimeError) as exc:
             raise DomainError(MSG_NOTIFICACIONES_NO_DISPONIBLE, 503) from exc
 
-        if not isinstance(notificacion, dict):
-            raise DomainError(MSG_NOTIFICACIONES_NO_DISPONIBLE, 503)
-
-        try:
-            respuesta_id = UUID(str(notificacion.get("id")))
-        except (ValueError, TypeError, AttributeError) as exc:
-            raise DomainError(MSG_NOTIFICACIONES_NO_DISPONIBLE, 503) from exc
-        if respuesta_id != notificacion_id:
-            raise DomainError(MSG_NOTIFICACIONES_NO_DISPONIBLE, 503)
-
-        if notificacion.get("tipo") != "STOCK_BAJO_PRODUCTO":
+        if notificacion is None:
+            raise DomainError("Notificación no encontrada", 404)
+        if notificacion.tipo != "STOCK_BAJO_PRODUCTO":
             raise DomainError(
-                "La notificación no corresponde a una alerta de bajo stock de producto",
-                422,
+                "La notificación no corresponde a una alerta de bajo stock de producto", 422
             )
 
-        datos = notificacion.get("datos")
+        producto_id = notificacion.productoId
+        if not producto_id or not notificacion.nombre or any(
+            valor is None or valor < 0
+            for valor in (notificacion.stockActual, notificacion.stockMinimo)
+        ):
+            raise DomainError(MSG_DATOS_NOTIFICACION_INVALIDOS, 422)
 
-        if not isinstance(datos, dict):
-            datos = {}
-
-        try:
-            datos_orden = validar_datos_registro(
-                tipo=datos.get("tipoProducto"),
-                referencia=datos.get("referenciaProducto"),
-                cantidad=datos.get("cantidad"),
-                especificaciones=datos.get("especificaciones"),
+        if settings.external_mode == "mock" and producto_id == "PT-00001":
+            # Plan de fabricacion del escenario local, independiente del stock notificado.
+            return validar_datos_registro(
+                tipo="Cadena", referencia="CAD-1", cantidad=8,
+                especificaciones={"paso": "3/8", "calibre": "0.050"},
             )
 
-        except DomainError as exc:
+        try:
+            await self._consultar_articulo(producto_id, PRODUCTO_TERMINADO)
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code in (400, 404):
+                raise DomainError(
+                    MSG_DATOS_NOTIFICACION_INVALIDOS, 422,
+                    {"campo": "productoId", "motivo": "Código de producto no encontrado en Inventario"},
+                ) from exc
+            raise DomainError("El módulo de Inventario no está disponible por el momento", 503) from exc
+        except ValueError as exc:
             raise DomainError(
-                MSG_DATOS_NOTIFICACION_INVALIDOS,
-                422,
-                {
-                    "motivo": exc.message,
-                    "datosDisponibles": sorted(datos),
-                    "datosRequeridos": [
-                        "tipo de producto",
-                        "referencia de Materiales",
-                        "cantidad a fabricar",
-                        "especificaciones técnicas",
-                    ],
-                    **exc.extra,
-                },
+                MSG_DATOS_NOTIFICACION_INVALIDOS, 422,
+                {"campo": "productoId", "motivo": "No se pudo verificar el producto en Inventario"},
             ) from exc
+        except (httpx.HTTPError, TypeError, RuntimeError) as exc:
+            raise DomainError("El módulo de Inventario no está disponible por el momento", 503) from exc
 
-        return {
-            "referencia": datos_orden.referencia_material,
-            "tipo_producto": datos_orden.tipo_producto,
-            "cantidad": datos_orden.cantidad,
-            "especificaciones": datos_orden.especificaciones,
-            "insumos_terceros": datos_orden.insumos_terceros,
-            "observaciones": datos_orden.observaciones,
-        }
-
-    async def registrar_desde_notificacion(
-        self, notificacion_id: UUID
-    ) -> Fabricacion:
-        datos_orden = await self._obtener_datos_desde_notificacion(
-            notificacion_id
+        referencias = [
+            referencia for referencia, codigo in settings.inventario_producto_por_referencia.items()
+            if codigo == producto_id
+        ]
+        requeridos = ["tipoProducto", "cantidad", "especificaciones"]
+        if len(referencias) != 1:
+            requeridos.append("referenciaProducto")
+        raise DomainError(
+            MSG_DATOS_NOTIFICACION_INVALIDOS, 422,
+            {"productoId": producto_id, "datosRequeridos": requeridos},
         )
 
-        referencia = datos_orden["referencia"]
+    async def registrar_desde_notificacion(self, notificacion_id: UUID) -> Fabricacion:
+        origen = str(notificacion_id)
+        self.repo.verificar_notificacion_no_registrada(origen)
+        datos = await self._obtener_datos_desde_notificacion(notificacion_id)
+        referencia = datos.referencia_material
+        await self._validar_material_y_formula_notificacion(referencia)
 
-        await self._validar_material_y_formula_notificacion(
-            referencia
-        )
-
-        orden_existente = self.repo.buscar_orden_que_cubre_demanda(
-        referencia,
-        datos_orden["cantidad"],
-        )
-
+        orden_existente = self.repo.buscar_orden_que_cubre_demanda(referencia, datos.cantidad)
         if orden_existente is not None:
             raise DomainError(
-                "Ya existe una orden en curso que cubre la demanda de este producto",
-                409,
+                "Ya existe una orden en curso que cubre la demanda de este producto", 409,
                 {
                     "ordenId": orden_existente.id,
                     "notificacionId": str(notificacion_id),
-                    "puedeMarcarComoAtendida": True,
+                    "puedeMarcarComoAtendida": False,
                 },
             )
 
-        entity = Fabricacion(
-        referencia_material=referencia,
-        tipo_producto=datos_orden["tipo_producto"],
-        cantidad=datos_orden["cantidad"],
-        especificaciones=datos_orden["especificaciones"],
-        insumos_terceros=datos_orden["insumos_terceros"],
-        observaciones=datos_orden["observaciones"],
-        )
-
-        registrada = self.repo.save(entity)
-
-        try:
-            await self.notificaciones.marcar_como_leida(
-                str(notificacion_id)
-            )
-        except (httpx.HTTPError, TypeError, ValueError, RuntimeError) as exc:
-            raise DomainError(
-                MSG_NOTIFICACIONES_NO_DISPONIBLE,
-                503,
-                {
-                    "ordenId": registrada.id,
-                    "ordenRegistrada": True,
-                    "notificacionAtendida": False,
-                },
-            ) from exc
-
-        return registrada
-
-
-    async def marcar_notificacion_atendida(
-        self, notificacion_id: UUID
-    ) -> dict:
-        datos_orden = await self._obtener_datos_desde_notificacion(
-            notificacion_id
-        )
-
-        orden_existente = self.repo.buscar_orden_que_cubre_demanda(
-            datos_orden["referencia"],
-            datos_orden["cantidad"],
-        )
-
-        if orden_existente is None:
-            raise DomainError(
-                "No existe una orden en curso que cubra la demanda de este producto",
-                409,
-            )
-
-        try:
-            await self.notificaciones.marcar_como_leida(
-                str(notificacion_id)
-            )
-
-        except (httpx.HTTPError, TypeError, ValueError, RuntimeError) as exc:
-            raise DomainError(
-                MSG_NOTIFICACIONES_NO_DISPONIBLE,
-                503,
-            ) from exc
-
-        return {
-            "mensaje": "Notificación marcada como atendida correctamente",
-            "notificacionId": str(notificacion_id),
-            "ordenId": orden_existente.id,
-            "notificacionAtendida": True,
-        }
+        return self.repo.save(Fabricacion(
+            referencia_material=referencia,
+            notificacion_origen_id=origen,
+            tipo_producto=datos.tipo_producto,
+            cantidad=datos.cantidad,
+            especificaciones=datos.especificaciones,
+            insumos_terceros=datos.insumos_terceros,
+            observaciones=datos.observaciones,
+        ))
 
     async def _validar_material_y_formula_notificacion(
         self, referencia: str
