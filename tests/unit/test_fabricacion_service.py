@@ -469,7 +469,7 @@ async def test_modificar_actualiza_campos_en_orden_registrada(make_service):
     data = FabricacionUpdate(
         cantidad=5,
         especificaciones_tecnicas="Acero inoxidable",
-        insumos_terceros=[{"nombre": "Tornillo", "cantidad": 4}],
+        insumos_terceros=[{"tipo": "Kit complementario", "cantidad": 4}],
         observaciones="Orden urgente",
     )
 
@@ -478,7 +478,7 @@ async def test_modificar_actualiza_campos_en_orden_registrada(make_service):
     assert result is entity
     assert entity.cantidad == 5
     assert entity.especificaciones_tecnicas == "Acero inoxidable"
-    assert entity.insumos_terceros == [{"nombre": "Tornillo", "cantidad": 4}]
+    assert entity.insumos_terceros == [{"tipo": "Kit complementario", "cantidad": 4}]
     assert entity.observaciones == "Orden urgente"
     assert entity.estado == EstadoFabricacion.REGISTRADA
     repository.save.assert_called_once_with(entity)
@@ -491,7 +491,7 @@ async def test_modificar_actualiza_campos_en_orden_registrada(make_service):
         ("cantidad", 5),
         ("especificaciones", {"paso": "3/8"}),
         ("especificaciones_tecnicas", "Acero inoxidable"),
-        ("insumos_terceros", [{"nombre": "Tornillo", "cantidad": 4}]),
+        ("insumos_terceros", [{"tipo": "Kit complementario", "cantidad": 4}]),
     ],
 )
 async def test_modificar_datos_productivos_reinicia_validacion(
@@ -500,7 +500,7 @@ async def test_modificar_datos_productivos_reinicia_validacion(
     entity = make_fabricacion(
         estado=EstadoFabricacion.VALIDADA,
         especificaciones_tecnicas="Acero al carbono",
-        insumos_terceros=[{"nombre": "Tuerca", "cantidad": 2}],
+        insumos_terceros=[{"tipo": "Motosierra", "cantidad": 2}],
     )
     service, repository, _, _ = make_service(entity)
 
@@ -565,7 +565,9 @@ async def test_modificar_rechaza_orden_fuera_de_estado_permitido(
     with pytest.raises(DomainError) as error:
         service.modificar(entity.id, FabricacionUpdate(cantidad=5))
 
-    assert error.value.status_code == 409
+    assert (error.value.status_code, error.value.message) == (
+        409, "La orden ya inició su producción y no puede modificarse",
+    )
     assert entity.estado == estado
     assert entity.cantidad == 3
     repository.save.assert_not_called()
@@ -578,7 +580,7 @@ async def test_modificar_orden_inexistente_devuelve_404(make_service):
     with pytest.raises(DomainError) as error:
         service.modificar("ORD-000124", FabricacionUpdate(cantidad=5))
 
-    assert error.value.status_code == 404
+    assert (error.value.status_code, error.value.message) == (404, "No se encontró la orden")
     repository.save.assert_not_called()
 
 

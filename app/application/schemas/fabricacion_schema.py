@@ -4,10 +4,20 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from app.core.exceptions import DomainError
 from app.domain.enums.estados import (
     EstadoFabricacion,
     EstadoSincronizacion,
     TipoProducto,
+)
+from app.domain.validators import (
+    MSG_CAMPOS_INMUTABLES,
+    MSG_SIN_CAMBIOS,
+    MSG_SIN_ESPECIFICACIONES,
+    validar_cantidad,
+    validar_especificaciones,
+    validar_insumos,
+    validar_observaciones,
 )
 
 
@@ -41,40 +51,41 @@ class FabricacionRegistrada(BaseModel):
 
 
 class FabricacionUpdate(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
 
-    cantidad: int | None = Field(default=None, gt=0, strict=True)
+    cantidad: int | None = None
     especificaciones: dict[str, Any] | None = None
-    especificaciones_tecnicas: str | None = Field(default=None, min_length=1)
-    insumos_terceros: list[dict[str, Any]] | None = None
-    observaciones: str | None = Field(default=None, max_length=250)
+    especificaciones_tecnicas: str | None = None
+    insumos_terceros: list[dict[str, Any]] | None = Field(default=None, alias="insumosTerceros")
+    observaciones: str | None = None
 
-    @field_validator("especificaciones")
-    @classmethod
-    def especificaciones_dict_no_vacias(
-        cls, value: dict[str, Any] | None
-    ) -> dict[str, Any] | None:
-        if value is not None and not any(
-            item is not None and (not isinstance(item, str) or item.strip())
-            for item in value.values()
-        ):
-            raise ValueError("Las especificaciones técnicas son obligatorias")
-        return value
+    _cantidad_positiva = field_validator("cantidad", mode="before")(validar_cantidad)
+    _atributos_tecnicos = field_validator("especificaciones", mode="before")(validar_especificaciones)
+    _insumos_validos = field_validator("insumos_terceros", mode="before")(validar_insumos)
+    _observaciones_validas = field_validator("observaciones", mode="before")(validar_observaciones)
 
-    @field_validator("especificaciones_tecnicas")
+    @model_validator(mode="before")
     @classmethod
-    def especificaciones_texto_no_vacias(cls, value: str | None) -> str | None:
-        if value is not None and not value.strip():
-            raise ValueError("Las especificaciones técnicas son obligatorias")
-        return value
+    def rechazar_campos_inmutables(cls, datos: Any) -> Any:
+        inmutables = {
+            "id", "tipoProducto", "tipo_producto", "referenciaProducto",
+            "referencia_material", "referencia_producto",
+        }
+        if isinstance(datos, dict) and inmutables.intersection(datos):
+            raise DomainError(MSG_CAMPOS_INMUTABLES, 422)
+        return datos
+
+    @field_validator("especificaciones_tecnicas", mode="before")
+    @classmethod
+    def validar_texto_tecnico_heredado(cls, valor: Any) -> str:
+        if not isinstance(valor, str) or not valor.strip():
+            raise DomainError(MSG_SIN_ESPECIFICACIONES, 422)
+        return valor
 
     @model_validator(mode="after")
-    def validar_cantidad_y_especificaciones_presentes(self) -> "FabricacionUpdate":
-        for field in ("cantidad", "especificaciones", "especificaciones_tecnicas"):
-            if field in self.model_fields_set and getattr(self, field) is None:
-                raise ValueError(f"{field} no puede ser nulo")
+    def exigir_algun_cambio(self) -> "FabricacionUpdate":
         if not self.model_fields_set:
-            raise ValueError("Debe enviar al menos un campo modificable")
+            raise DomainError(MSG_SIN_CAMBIOS, 422)
         return self
 
 

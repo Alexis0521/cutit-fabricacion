@@ -182,7 +182,7 @@ def test_manufacturer_without_subject_cannot_register_order(api_client):
         {"cantidad": 5},
         {"especificaciones": {"paso": "3/8"}},
         {"especificaciones_tecnicas": "Acero inoxidable"},
-        {"insumos_terceros": [{"nombre": "Tornillo", "cantidad": 4}]},
+        {"insumos_terceros": [{"tipo": "Kit complementario", "cantidad": 4}]},
         {"observaciones": "Prioridad alta"},
     ],
 )
@@ -229,7 +229,7 @@ def test_modificar_permite_fabricante_autenticado(api_client):
 
 @pytest.mark.parametrize(
     "campo",
-    ["id", "tipo_producto", "referencia_material", "referencia_producto"],
+    ["id", "tipoProducto", "tipo_producto", "referenciaProducto", "referencia_material", "referencia_producto"],
 )
 def test_modificar_rechaza_campos_no_modificables(api_client, campo):
     client, service = api_client
@@ -240,40 +240,54 @@ def test_modificar_rechaza_campos_no_modificables(api_client, campo):
     )
 
     assert response.status_code == 422
+    assert response.json() == {"detail": "El tipo de producto y la referencia no se pueden modificar"}
     service.modificar.assert_not_called()
 
 
 @pytest.mark.parametrize(
-    "payload",
+    ("payload", "mensaje"),
     [
-        {},
-        {"cantidad": 0},
-        {"cantidad": True},
-        {"cantidad": 2.5},
-        {"cantidad": None},
-        {"especificaciones_tecnicas": ""},
-        {"especificaciones_tecnicas": "   "},
-        {"especificaciones_tecnicas": None},
-        {"insumos_terceros": "no es una lista"},
-        {"observaciones": "x" * 251},
+        (None, "No se indicó ningún dato a modificar"),
+        ({}, "No se indicó ningún dato a modificar"),
+        *[
+            ({"cantidad": valor}, "La cantidad debe ser un número entero mayor que cero")
+            for valor in (0, -1, True, 2.5, "8", None)
+        ],
+        *[
+            ({campo: valor}, "Faltan las especificaciones técnicas")
+            for campo, valor in (
+                ("especificaciones", {}), ("especificaciones", None),
+                ("especificaciones", {"paso": []}), ("especificaciones", {"": "3/8"}),
+                ("especificaciones_tecnicas", ""), ("especificaciones_tecnicas", "   "),
+                ("especificaciones_tecnicas", None),
+            )
+        ],
+        *[
+            ({campo: valor}, "Los insumos de terceros no son válidos")
+            for campo, valor in (
+                ("insumos_terceros", "no es una lista"),
+                ("insumosTerceros", [{"tipo": "Tornillo", "cantidad": 1}]),
+                ("insumosTerceros", [{"tipo": "Motosierra", "cantidad": -5}]),
+                ("insumosTerceros", [{"tipo": "Kit complementario"}]),
+                ("insumosTerceros", [{"cantidad": 2}]),
+            )
+        ],
+        ({"observaciones": "x" * 251}, "Las observaciones no pueden superar 250 caracteres"),
     ],
 )
-def test_modificar_rechaza_body_vacio_y_datos_invalidos(api_client, payload):
+def test_modificar_rechaza_body_vacio_y_datos_invalidos(api_client, payload, mensaje):
     client, service = api_client
-
-    response = client.patch(
-        f"/fabricaciones/{uuid4()}",
-        json=payload,
-    )
+    response = client.patch(f"/fabricaciones/{uuid4()}", json=payload)
 
     assert response.status_code == 422
+    assert response.json() == {"detail": mensaje}
     service.modificar.assert_not_called()
 
 
 def test_modificar_orden_inexistente_devuelve_404(api_client):
     client, service = api_client
     service.modificar.side_effect = DomainError(
-        "Fabricación no encontrada",
+        "No se encontró la orden",
         404,
     )
 
@@ -283,12 +297,13 @@ def test_modificar_orden_inexistente_devuelve_404(api_client):
     )
 
     assert response.status_code == 404
+    assert response.json() == {"detail": "No se encontró la orden"}
 
 
 def test_modificar_estado_no_permitido_devuelve_409(api_client):
     client, service = api_client
     service.modificar.side_effect = DomainError(
-        "Solo se pueden modificar órdenes Registradas o Validadas",
+        "La orden ya inició su producción y no puede modificarse",
         409,
     )
 
@@ -298,6 +313,7 @@ def test_modificar_estado_no_permitido_devuelve_409(api_client):
     )
 
     assert response.status_code == 409
+    assert response.json() == {"detail": "La orden ya inició su producción y no puede modificarse"}
 
 
 @pytest.mark.parametrize(

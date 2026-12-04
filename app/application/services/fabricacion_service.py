@@ -18,6 +18,7 @@ from app.core.exceptions import DomainError
 from app.domain.entities.fabricacion import Fabricacion
 from app.domain.enums.estados import EstadoFabricacion, EstadoFormula, EstadoSincronizacion
 from app.domain.validators import (
+    MSG_ESTADO_MODIFICACION,
     MSG_ORDEN_NO_ENCONTRADA,
     MSG_REFERENCIA_INVALIDA,
     DatosOrden,
@@ -366,21 +367,12 @@ class FabricacionService:
         fabricacion_id: str,
         data: FabricacionUpdate,
     ) -> Fabricacion:
-        entity = self._get(fabricacion_id)
+        entity = self._get_orden(fabricacion_id)
 
-        if entity.estado not in (
-            EstadoFabricacion.REGISTRADA,
-            EstadoFabricacion.VALIDADA,
-        ):
-            raise DomainError(
-                "Solo se pueden modificar órdenes Registradas o Validadas",
-                409,
-            )
+        if entity.estado not in (EstadoFabricacion.REGISTRADA, EstadoFabricacion.VALIDADA):
+            raise DomainError(MSG_ESTADO_MODIFICACION, 409)
 
         cambios = data.model_dump(exclude_unset=True)
-        if not cambios:
-            raise DomainError("Debe enviar al menos un campo modificable", 422)
-
         requiere_revalidacion = any(
             campo in cambios
             and getattr(entity, campo) != cambios[campo]

@@ -87,14 +87,14 @@ async def registrar(
 @router.patch("/{fabricacion_id}", response_model=ModificacionResult)
 def modificar(
     fabricacion_id: OrdenId,
-    data: FabricacionUpdate,
+    data: FabricacionUpdate | None = None,
     service: FabricacionService = Depends(get_fabricacion_service),
     _: dict = Depends(
         require_roles("FABRICANTE", "GERENTE_FABRICACION")
     ),
 ) -> ModificacionResult:
     try:
-        fabricacion = service.modificar(fabricacion_id, data)
+        fabricacion = service.modificar(fabricacion_id, data if data is not None else FabricacionUpdate())
 
     except DomainError:
         raise
