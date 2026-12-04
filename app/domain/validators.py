@@ -7,6 +7,7 @@ from app.core.exceptions import DomainError
 from app.domain.enums.estados import EstadoFabricacion, EstadoFormula, TipoProducto
 
 MAX_OBSERVACIONES = 250
+MAX_CANTIDAD_ORDEN = 2**31 - 1  # PostgreSQL INTEGER
 
 MSG_DATOS_OBLIGATORIOS = "Faltan datos obligatorios"
 MSG_TIPO_INVALIDO = "El tipo de producto no es válido"
@@ -117,7 +118,7 @@ def validar_observaciones(observaciones: Any) -> str | None:
 
 
 def validar_cantidad(cantidad: Any) -> int:
-    if not _es_entero_positivo(cantidad):
+    if not _es_entero_positivo(cantidad) or cantidad > MAX_CANTIDAD_ORDEN:
         raise DomainError(MSG_CANTIDAD_INVALIDA, 422)
     return cantidad
 

@@ -335,3 +335,26 @@ def test_modificacion_persiste_insumos_normalizados_e_invalida_orden(entorno, ca
         assert orden is not None
         assert orden.especificaciones == {"atributo_tecnico": 0}
         assert orden.insumos_terceros == [{"tipo": "Kit complementario", "cantidad": 3}]
+
+
+@pytest.mark.parametrize("modificar", [False, True])
+def test_limite_de_cantidad_del_integer_postgresql(entorno, modificar):
+    cliente, _, sesiones = entorno
+    if modificar:
+        orden_id = cliente.post("/fabricaciones", json=PAYLOAD).json()["id"]
+
+        def enviar(cantidad):
+            return cliente.patch(f"/fabricaciones/{orden_id}", json={"cantidad": cantidad})
+    else:
+        def enviar(cantidad):
+            return cliente.post("/fabricaciones", json={**PAYLOAD, "cantidad": cantidad})
+
+    limite = 2**31 - 1
+    aceptada = enviar(limite)
+    assert aceptada.status_code == (200 if modificar else 201)
+    orden_id = aceptada.json()["id"]
+    rechazada = enviar(limite + 1)
+    assert rechazada.status_code == 422
+    assert rechazada.json()["detail"] == "La cantidad debe ser un número entero mayor que cero"
+    with sesiones() as db:
+        assert db.get(FabricacionModel, orden_id).cantidad == limite

@@ -15,6 +15,7 @@ from app.core.exceptions import DomainError
 from app.core.security import current_user
 from app.domain.entities.fabricacion import Fabricacion
 from app.domain.enums.estados import EstadoFabricacion, TipoProducto
+from app.domain.validators import DatosOrden
 from app.infrastructure.database.connection import Base, get_db
 from app.infrastructure.external.notificaciones_client import NOTIFICACION_STOCK_MOCK
 from app.infrastructure.repositories.fabricacion_repository import FabricacionRepository
@@ -228,4 +229,18 @@ async def test_formula_aprobada_pero_incompleta_no_permite_registro(service, mon
     assert error.value.status_code == 422
     assert error.value.extra["campo"] == "formula"
     service.repo.bloquear_demanda.assert_not_called()
+    service.repo.save.assert_not_called()
+
+@pytest.mark.anyio
+async def test_hu09_rechaza_cantidad_fuera_del_rango_antes_de_persistir(service):
+    service._obtener_datos_desde_notificacion = AsyncMock(return_value=DatosOrden(
+        TipoProducto.CADENA, "CAD-1", 2**31, {"paso": "3/8"},
+    ))
+    service._validar_material_y_formula_notificacion = AsyncMock()
+    with pytest.raises(DomainError) as fallo:
+        await service.registrar_desde_notificacion(NOTIFICACION_STOCK_MOCK.id)
+    assert fallo.value.status_code == 422
+    assert fallo.value.message == "No fue posible obtener los datos de la orden desde la notificación"
+    assert fallo.value.extra["campo"] == "cantidad"
+    service._validar_material_y_formula_notificacion.assert_not_awaited()
     service.repo.save.assert_not_called()

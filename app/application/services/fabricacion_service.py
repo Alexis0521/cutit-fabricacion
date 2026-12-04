@@ -30,12 +30,14 @@ from app.core.exceptions import DomainError
 from app.domain.entities.fabricacion import Fabricacion
 from app.domain.enums.estados import EstadoFabricacion, EstadoFormula, EstadoSincronizacion
 from app.domain.validators import (
+    MSG_CANTIDAD_INVALIDA,
     MSG_ESTADO_MODIFICACION,
     MSG_ORDEN_NO_ENCONTRADA,
     MSG_REFERENCIA_INVALIDA,
     TIPOS_INSUMOS_TERCEROS,
     DatosOrden,
     FiltrosOrdenes,
+    validar_cantidad,
     validar_datos_cierre,
     validar_datos_registro,
     validar_formula_aprobada,
@@ -163,7 +165,15 @@ class FabricacionService:
     async def registrar_desde_notificacion(self, notificacion_id: UUID) -> Fabricacion:
         origen = str(notificacion_id)
         self.repo.verificar_notificacion_previa(origen)
-        datos = await self._obtener_datos_desde_notificacion(notificacion_id)
+        try:
+            datos = await self._obtener_datos_desde_notificacion(notificacion_id)
+            validar_cantidad(datos.cantidad)
+        except DomainError as exc:
+            if exc.status_code != 422 or exc.message != MSG_CANTIDAD_INVALIDA:
+                raise
+            raise DomainError(
+                MSG_DATOS_NOTIFICACION_INVALIDOS, 422, {"campo": "cantidad", "motivo": exc.message},
+            ) from exc
         referencia = datos.referencia_material
         await self._validar_material_y_formula_notificacion(referencia)
 
