@@ -1244,6 +1244,7 @@ async def test_cierre_parcial_reintenta_solo_la_linea_rechazada(make_service, mo
         formula_snapshot=FORMULA_CIERRE,
         insumos_terceros=[{"tipo": "Motosierra", "cantidad": 2}],
     )
+    entity.modo_produccion = "http"
     service, repository, materiales, inventario = make_service(entity)
     inventario.consultar_disponibilidad.side_effect = [
         {"tipo": "PRODUCTO_TERMINADO"}, {"tipo": "MATERIA_PRIMA", "unidadMedida": "g"},
@@ -1331,6 +1332,7 @@ async def test_cierre_sin_mapeo_tercero_es_irreversible_y_queda_pendiente(make_s
         estado=EstadoFabricacion.EN_PROCESO, formula_snapshot=FORMULA_CIERRE,
         insumos_terceros=[{"tipo": "Motosierra", "cantidad": 1}],
     )
+    entity.modo_produccion = "http"
     service, _, _, inventario = make_service(entity)
     inventario.consultar_disponibilidad.return_value = {"tipo": "PRODUCTO_TERMINADO"}
     await service.cerrar(entity.id, DATOS_CIERRE)
@@ -1508,3 +1510,37 @@ async def test_iniciar_distingue_formula_ausente_e_incompleta(make_service, form
     assert (error.value.status_code, error.value.message) == (status, mensaje)
     assert entity.estado == EstadoFabricacion.VALIDADA
     repo.save.assert_not_called()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("anterior", ["mock", None])
+async def test_inicio_http_invalida_validacion_sin_evidencia_http(make_service, monkeypatch, anterior):
+    monkeypatch.setattr(settings, "external_mode", "http")
+    orden = make_fabricacion(estado=EstadoFabricacion.VALIDADA, formula_snapshot=FORMULA)
+    orden.modo_produccion = anterior
+    service, repo, _, _ = make_service(orden)
+    monkeypatch.setattr(service, "_consultar_formula", AsyncMock(return_value=FORMULA))
+    with pytest.raises(DomainError, match="requiere volver a validar") as fallo:
+        await service.iniciar(orden.id, {"role": "GERENTE_FABRICACION"})
+    assert fallo.value.status_code == 409
+    assert orden.estado == EstadoFabricacion.REGISTRADA
+    assert orden.modo_produccion is None
+    repo.save.assert_called_once_with(orden)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("modo", ["mock", "http"])
+async def test_validar_e_iniciar_registran_modo_verificado(make_service, monkeypatch, modo):
+    monkeypatch.setattr(settings, "external_mode", modo)
+    orden = make_fabricacion()
+    service, _, _, inventario = make_service(orden)
+    monkeypatch.setattr(service, "_consultar_formula", AsyncMock(return_value=FORMULA))
+    inventario.consultar_disponibilidad.return_value = {
+        "disponible": 1000, "tipo": "MATERIA_PRIMA", "unidadMedida": "g",
+    }
+    validada, faltantes = await service.validar(orden.id)
+    assert not faltantes
+    assert validada.modo_produccion == modo
+    iniciada = await service.iniciar(orden.id, {"role": "GERENTE_FABRICACION"})
+    assert iniciada.modo_produccion == modo
+    assert iniciada.estado == EstadoFabricacion.EN_PROCESO

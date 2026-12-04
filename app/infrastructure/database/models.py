@@ -45,6 +45,7 @@ class FabricacionModel(Base):
     sincronizacion: Mapped[EstadoSincronizacion] = mapped_column(SAEnum(EstadoSincronizacion), nullable=False)
     formula_version: Mapped[str | None] = mapped_column(String(100), nullable=True)
     formula_snapshot: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    modo_produccion: Mapped[str | None] = mapped_column(String(4), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(UTC))
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     closed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

@@ -16,7 +16,7 @@ Implementa el flujo básico de registro, validación, inicio, consulta de fórmu
 
 1. Copia `.env.example` a `.env`.
 2. Completa las variables obligatorias. Para Docker Compose también define `POSTGRES_DB`, `POSTGRES_USER` y `POSTGRES_PASSWORD`.
-3. Ejecuta `docker compose up --build`.
+3. Levanta PostgreSQL con `docker compose up -d --wait db`, construye con `docker compose build api`, aplica el esquema con `docker compose run --rm --no-deps api alembic upgrade head` y arranca con `docker compose up -d --wait api`.
 4. Consulta la documentación interactiva de FastAPI en `http://localhost:8000/docs`.
 5. Token JWT: `docker compose exec api python -c "import os,jwt,time; print(jwt.encode({'sub':'usuario-prueba','role':'FABRICANTE','exp':int(time.time())+3600}, os.environ['JWT_SECRET'], algorithm=os.getenv('JWT_ALGORITHM','HS256')))"`
 
@@ -34,7 +34,9 @@ Los puertos y credenciales se configuran mediante variables de entorno; no se de
 
 El pipeline publica las imágenes tras las pruebas, la cobertura y el análisis de SonarCloud. Los pushes a `main` también deben aprobar el Quality Gate antes de publicar y desplegar en EC2. En `develop` y en los pull requests admitidos, SonarCloud analiza el código sin que el workflow espere el resultado del Quality Gate. El servidor usa el SHA para descargar la imagen, ejecutar `alembic upgrade head` y esperar a que la API responda en `/health`. Tras esa comprobación, el script persiste un solo `IMAGE_TAG` en el `.env` del servidor. Una recreación manual desde el directorio de despliegue usa ese SHA. Para desarrollo local, configura `IMAGE_TAG=latest` y `DEPLOYMENT_READY=1` como indica `.env.example`.
 
-Antes de migrar, el script instala la configuración de Compose y deja `DEPLOYMENT_READY` vacía en el `.env`. Esto impide que Compose recree la API manualmente. El primer despliegue puede empezar con un `.env` sin `IMAGE_TAG` ni `DEPLOYMENT_READY`, porque el pipeline suministra ambos a sus propios comandos. Cuando `/health` confirma que PostgreSQL responde, el script guarda el SHA y levanta el bloqueo en la misma escritura atómica.
+Antes de migrar, el script instala la configuración de Compose, deja `DEPLOYMENT_READY` vacía en el `.env` y detiene la API anterior. Reserva una ventana de indisponibilidad para la migración y el arranque. El primer despliegue puede empezar con un `.env` sin `IMAGE_TAG` ni `DEPLOYMENT_READY` porque el pipeline suministra ambos a sus comandos. Cuando `/health` confirma la conexión a PostgreSQL, el script guarda el SHA y levanta el bloqueo en una escritura atómica. La sonda solo comprueba la aplicación y la base local. Si la base no responde devuelve 503; la disponibilidad de Materiales, Inventario y Notificaciones se comprueba por separado.
+
+Si una migración o el arranque falla, conserva el bloqueo, revisa la revisión de Alembic y reanuda el despliegue con un SHA compatible. El script no intenta un downgrade ni reactiva la versión anterior. Si el contenedor está saludable pero falla el guardado del SHA, el bloqueo impide que una recreación normal use la etiqueta anterior. Comprueba la imagen activa y el estado de la base antes de repetir el despliegue. La API se ejecuta con un usuario sin privilegios y Alembic es quien crea y actualiza el esquema.
 
 Alembic se ejecuta con la imagen candidata mientras la API anterior sigue activa. Las migraciones deben ser compatibles con ambas versiones durante esa transición. Si falla la migración, la API no se recrea. Si falla el arranque, la salud o la escritura final, se mantiene el bloqueo y el último SHA confirmado. Usa `docker ps` y `docker logs` para diagnosticar el contenedor y vuelve a ejecutar el despliegue tras corregir el fallo. El pipeline no ejecuta downgrades ni arranca automáticamente una imagen anterior.
 
@@ -43,6 +45,8 @@ Alembic se ejecuta con la imagen candidata mientras la API anterior sigue activa
 `EXTERNAL_MODE=mock` habilita respuestas locales simplificadas para probar el flujo sin disponer de los servicios externos. El mock no representa los contratos reales ni simula faltantes de inventario.
 
 ## Modo HTTP
+
+`EXTERNAL_MODE` admite exclusivamente `mock` y `http`. La validación y el inicio registran el modo utilizado. Las órdenes históricas conservan el modo desconocido. En HTTP, una orden Validada de origen desconocido o mock requiere revalidación antes de iniciar. Para una orden ya En Proceso o Cerrada de ese origen, el cierre o reintento con efectos reales queda bloqueado hasta conciliación. No se deduce el origen a partir de una fórmula o referencia histórica.
 
 `EXTERNAL_MODE=http` utiliza las URLs configuradas:
 
@@ -82,13 +86,13 @@ Los nombres JSON documentados aquí para filtros, cantidades y campos se usan se
 
 ## Autenticación
 
-La API espera un JWT firmado con `JWT_SECRET` y `JWT_ALGORITHM`. El token debe incluir el claim `role` con uno de estos valores:
+La API espera un JWT firmado con `JWT_SECRET` y `JWT_ALGORITHM`. El token debe incluir `exp` numérico vigente, `sub` de texto no vacío y `role` con uno de estos valores:
 
 - `FABRICANTE`
 - `GERENTE_FABRICACION`
 - `ENCARGADO_ENSAMBLAJE`
 
-La emisión y renovación de tokens corresponde al proveedor central de identidad, fuera del alcance de este módulo.
+La emisión y renovación de tokens corresponde al proveedor central de identidad. Confirma con ese equipo si el servicio debe aceptar tokens con `aud` y qué valores de audiencia y emisor le corresponden. Proporciona las claves mediante el entorno o el gestor de secretos.
 
 El claim `sub` identifica al usuario. Al registrar una orden, un `FABRICANTE` queda asignado automáticamente a ella mediante su `sub`; el campo `fabricante_id` del body no se utiliza para asignar identidades. Como no hay un servicio confiable para verificar otros fabricantes, las órdenes registradas por un `GERENTE_FABRICACION` quedan sin fabricante asignado. El gerente puede iniciar cualquier orden validada; un fabricante solo puede iniciar órdenes asignadas a su `sub`.
 

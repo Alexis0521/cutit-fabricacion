@@ -93,6 +93,12 @@ mv -fT -- "$candidate" docker-compose.yml
 persist_deployment_state block
 compose=(docker compose --project-directory "$project_dir" --env-file .env -f docker-compose.yml)
 
+# Evita que una API de la version anterior escriba mientras cambia el esquema.
+if ! "${compose[@]}" stop api; then
+  echo "No se pudo detener la API anterior. No se ejecuto Alembic y el bloqueo sigue activo." >&2
+  exit 1
+fi
+
 if ! "${compose[@]}" run --rm --no-deps api alembic upgrade head; then
   echo "Fallo la migracion. No se recreo la API y el bloqueo sigue activo." >&2
   exit 1
@@ -100,6 +106,7 @@ fi
 
 if ! "${compose[@]}" up -d --no-deps --no-build --wait --wait-timeout 90 api; then
   "${compose[@]}" ps api || true
+  "${compose[@]}" stop api || true
   echo "La imagen no quedo saludable. El bloqueo sigue activo; revisar el despliegue." >&2
   exit 1
 fi

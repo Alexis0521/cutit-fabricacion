@@ -53,6 +53,7 @@ from app.infrastructure.external.notificaciones_client import NotificacionesClie
 from app.infrastructure.repositories.fabricacion_repository import FabricacionRepository
 
 MAX_LINEAS_SALIDA = 50
+MSG_MODO_PRODUCCION = "El modo de producción de la orden requiere conciliación con Inventario"
 MSG_FORMULA_REVALIDAR = "La fórmula requiere volver a validar la orden"
 MSG_INVENTARIO_NO_DISPONIBLE = "El módulo de Inventario no está disponible por el momento"
 
@@ -357,6 +358,7 @@ class FabricacionService:
             raise DomainError(MSG_FORMULA_REVALIDAR, 409)
 
         entity.validar(formula_actual)
+        entity.modo_produccion = settings.external_mode
         return self.repo.save(entity), []
 
     def _requerimientos_insumos(
@@ -474,11 +476,12 @@ class FabricacionService:
             except DomainError:
                 # Una captura anterior incompleta no acredita disponibilidad.
                 pass
-        if huella_validada != huella_actual:
+        if huella_validada != huella_actual or not self._modo_produccion_compatible(entity):
             entity.invalidar_validacion()
             self.repo.save(entity)
             raise DomainError(MSG_FORMULA_REVALIDAR, 409)
         entity.iniciar(formula)
+        entity.modo_produccion = settings.external_mode
         return self.repo.save(entity)
 
     def _huella_formula(self, formula: dict) -> tuple:
@@ -614,6 +617,8 @@ class FabricacionService:
         referencia = entity.id
         if len(referencia) > 30:
             referencia = "FAB-" + urlsafe_b64encode(UUID(entity.id).bytes).decode().rstrip("=")
+        if not self._modo_produccion_compatible(entity):
+            raise DomainError(MSG_MODO_PRODUCCION, 409)
         entity.cerrar(datos.cantidad_producida, datos.fecha_cierre)
         entity.referencia_fabricacion = referencia
         entity.marcar_no_sincronizada()
@@ -635,7 +640,8 @@ class FabricacionService:
                 {"motivo": "El cierre anterior requiere conciliación con Inventario"},
             )
         if (
-            ingreso.get("modo") != settings.external_mode
+            not self._modo_produccion_compatible(entity)
+            or ingreso.get("modo") != settings.external_mode
             or ingreso.get("estado") not in ("pendiente", "rechazado", "confirmado")
             or salida.get("estado") not in ("pendiente", "rechazado", "confirmado")
             or ("codigo" in ingreso) != isinstance(salida.get("lineas"), list)
@@ -653,6 +659,12 @@ class FabricacionService:
         if entity.sincronizacion != EstadoSincronizacion.SINCRONIZADO:
             raise DomainError(MSG_INVENTARIO_NO_DISPONIBLE, 503)
         return entity
+
+    @staticmethod
+    def _modo_produccion_compatible(entity: Fabricacion) -> bool:
+        return entity.modo_produccion == settings.external_mode or (
+            entity.modo_produccion is None and settings.external_mode == "mock"
+        )
 
     def _get_orden(self, fabricacion_id: str) -> Fabricacion:
         entity = self.repo.get(fabricacion_id)

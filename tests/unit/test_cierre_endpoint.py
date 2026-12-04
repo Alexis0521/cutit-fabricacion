@@ -6,7 +6,7 @@ repositorio en memoria y el módulo de Inventario simulado mediante `httpx.MockT
 
 import copy
 import json
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from unittest.mock import Mock
 
 import httpx
@@ -176,7 +176,8 @@ def entorno(monkeypatch):
 
 def token(role: str = "FABRICANTE") -> dict[str, str]:
     codificado = jwt.encode(
-        {"sub": "fab-1", "role": role}, settings.jwt_secret, algorithm=settings.jwt_algorithm
+        {"sub": "fab-1", "role": role, "exp": datetime.now(UTC) + timedelta(minutes=5)},
+        settings.jwt_secret.get_secret_value(), algorithm=settings.jwt_algorithm,
     )
     return {"Authorization": f"Bearer {codificado}"}
 
@@ -193,6 +194,7 @@ def sembrar(
         id=ID_ORDEN,
         estado=estado,
         fabricante_id="fab-1",
+        modo_produccion="http",
         insumos_terceros=insumos_terceros or [],
         formula_snapshot={
             "estado": "APROBADA",
@@ -846,3 +848,31 @@ def test_salida_sin_confirmacion_conserva_el_lote_y_no_reenvia(entorno, status, 
     if status == 503:
         assert intento["codigoHttp"] == 503
     assert len(inventario.a(INGRESO)) == len(inventario.a(SALIDA)) == 1
+
+
+@pytest.mark.parametrize("modo", [None, "mock"])
+def test_http_bloquea_cierre_sin_evidencia_de_produccion_http(entorno, modo):
+    cliente, repo, inventario = entorno
+    orden = sembrar(repo)
+    orden.modo_produccion = modo
+    repo.save(orden)
+    respuesta = cerrar(cliente)
+    assert respuesta.status_code == 409
+    assert "conciliaci" in respuesta.json()["detail"]
+    assert repo.get(ID_ORDEN).estado == EstadoFabricacion.EN_PROCESO
+    assert not inventario.peticiones
+
+
+@pytest.mark.parametrize("modo", [None, "mock"])
+def test_http_bloquea_reintento_sin_evidencia_de_produccion_http(entorno, modo):
+    cliente, repo, inventario = entorno
+    sembrar_no_sincronizada(entorno)
+    orden = repo.get(ID_ORDEN)
+    orden.modo_produccion = modo
+    repo.save(orden)
+    inventario.recuperarse()
+    respuesta = sincronizar(cliente)
+    assert respuesta.status_code == 503
+    assert "conciliaci" in respuesta.json()["motivo"]
+    assert repo.get(ID_ORDEN).sync_attempts == 1
+    assert not inventario.peticiones

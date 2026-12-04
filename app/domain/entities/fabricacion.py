@@ -52,6 +52,7 @@ class Fabricacion:
     salida_inventario: dict | None = None
     revision_cierre: int = 0
     notificacion_origen_id: str | None = None
+    modo_produccion: str | None = None
 
     def __post_init__(self) -> None:
         if self.cantidad <= 0:
@@ -91,6 +92,7 @@ class Fabricacion:
 
     def invalidar_validacion(self) -> None:
         self.formula_snapshot = None
+        self.modo_produccion = None
         self.estado = EstadoFabricacion.REGISTRADA
 
     def asegurar_en_proceso(self) -> None:

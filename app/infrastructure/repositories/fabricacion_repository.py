@@ -38,6 +38,7 @@ class FabricacionRepository:
             "sincronizacion": entity.sincronizacion,
             "formula_version": entity.formula_version,
             "formula_snapshot": entity.formula_snapshot,
+            "modo_produccion": entity.modo_produccion,
             "created_at": entity.created_at,
             "started_at": entity.started_at,
             "closed_at": entity.closed_at,
@@ -261,6 +262,7 @@ class FabricacionRepository:
         entity.sincronizacion = model.sincronizacion
         entity.formula_version = model.formula_version
         entity.formula_snapshot = model.formula_snapshot
+        entity.modo_produccion = model.modo_produccion
         entity.created_at = model.created_at
         entity.started_at = model.started_at
         entity.closed_at = model.closed_at

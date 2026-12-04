@@ -23,7 +23,7 @@ from app.domain.validators import DatosOrden
 from app.infrastructure.repositories.fabricacion_repository import FabricacionRepository
 
 ANTERIOR = "20261204_notificacion_origen"
-ACTUAL = "20261205_alinea_secuencia_ord"
+ACTUAL = "20261206_modo_produccion"
 ORIGEN = "12000000-0000-4000-8000-000000000001"
 INSERTO_HISTORICO = """
     INSERT INTO fabricaciones (
@@ -96,6 +96,7 @@ def test_actualizar_preserva_ordenes_y_nunca_retrocede(
             assert orden.notificacion_origen_id == (ORIGEN if indice == 0 else None)
             assert orden.ingreso_inventario == {"estado": "incierto"}
             assert orden.sync_attempts == 2
+            assert orden.modo_produccion is None
         nueva = repo.save(Fabricacion(referencia_material="CAD-1", tipo_producto=TipoProducto.CADENA, cantidad=1))
         assert nueva.id == esperado
 
