@@ -111,6 +111,8 @@ Cuchilla:
 
 Los callbacks verifican HMAC-SHA256 sobre la marca de tiempo y el cuerpo original, con una ventana de cinco minutos. La consulta de alertas ordena por `stockActual / stockMinimo`; un mínimo de cero impide calcular la urgencia y devuelve `503`. La ruta de alta desde alerta funciona en mock con el UUID `123e4567-e89b-42d3-a456-426614174000`. En HTTP devuelve `422` cuando falta un plan autorizado con tipo, cantidad y especificaciones, además de la fórmula aprobada si corresponde a una cuchilla. El contrato de Notificaciones disponible permite consultar `leida`; sigue pendiente una operación documentada para cambiar la lectura o registrar la atención.
 
+El cliente `NotificacionesClient.notificar(...)` envía condiciones urgentes mediante `POST /notificaciones` con el tipo `CONDICION_URGENTE`. Fabricación aún no tiene un disparador automático definido para llamar a ese cliente.
+
 ### Consumo, sincronización e históricos
 
 - La validación calcula con `Decimal`, multiplica por las unidades de la orden y consolida por SKU antes de aplicar `ROUND_HALF_UP` a dos decimales. Por ejemplo, `0.335 × 3` da `1.01`. Rechaza totales inferiores a `0.01`, valores no finitos y fracciones de `und`. Los terceros se calculan por el total declarado. Las unidades de fórmula e Inventario deben coincidir.
@@ -118,6 +120,12 @@ Los callbacks verifican HMAC-SHA256 sobre la marca de tiempo y el cuerpo origina
 - Inventario recibe cantidades como cadenas y fechas en formato `DD/MM/AAAA`. El ingreso HTTP admite hasta 30 días de antigüedad según la fecha de Bogotá. Las salidas se dividen en lotes de hasta 50 líneas.
 - Un ingreso nuevo tiene una referencia `FI-` y cada lote de salida una `FS-`, seguidas de un UUID codificado en Base64 URL sin relleno. Tienen 25 caracteres y se persisten antes del envío. Un reintento apto conserva la referencia y el subconjunto pendiente de su lote.
 - La concurrencia y la evidencia por movimiento impiden reenvíos locales duplicados. La referencia sirve para rastrear el movimiento. Inventario no garantiza idempotencia. Los resultados inciertos, incluidas escrituras con respuesta ambigua, requieren conciliación manual. No hay un endpoint de historial confirmado para recuperarlos.
+
+### Limitaciones conocidas
+
+- El ensamblaje de cadenas requiere confirmar los componentes y cantidades por modelo y la operación de Inventario para consumir cuchillas.
+- El alta desde alertas en HTTP requiere un plan de fabricación autorizado. Cambiar el estado de lectura o registrar la atención requiere un contrato de Notificaciones.
+- Los movimientos inciertos se concilian manualmente. Inventario carece de idempotencia documentada y de un endpoint de historial confirmado para este fin.
 
 ## Pruebas y calidad
 
@@ -134,9 +142,11 @@ git diff --check
 
 Para incluir migraciones y concurrencia, define `FABRICACION_TEST_POSTGRES_URL` con una base **aislada de PostgreSQL 16.8**, por ejemplo `postgresql+psycopg://<usuario>:<clave>@127.0.0.1:<puerto>/fabricacion_test`. Las pruebas crean esquemas temporales en esa base. En CI PostgreSQL es obligatorio. **Última verificación local registrada: 678 pruebas aprobadas y 95,92 % de cobertura**, con integraciones HTTP simuladas y PostgreSQL local.
 
+Antes de los últimos ajustes se completó con éxito el flujo de fabricación de cuchillas contra las APIs reales de Materiales e Inventario. La verificación automatizada anterior corresponde a respuestas HTTP simuladas y no revalida ese entorno real.
+
 ## CI/CD y despliegue
 
-[GitHub Actions](.github/workflows/ci.yml) ejecuta Ruff, Mypy y Pytest con PostgreSQL 16.8, exige cobertura mínima del 80 % y construye la imagen. Los pushes a `main` esperan el Quality Gate de SonarCloud antes de publicar y habilitar el despliegue a EC2. En `develop` y en los PR admitidos, el análisis se ejecuta sin esperar el Quality Gate. CI requiere el secreto `CI_POSTGRES_PASSWORD`.
+[GitHub Actions](.github/workflows/ci.yml) ejecuta Ruff, Mypy y Pytest con PostgreSQL 16.8, exige cobertura mínima del 80 % y construye la imagen. SonarCloud analiza el código para detectar problemas de calidad y seguridad. Los pushes a `main` esperan que se apruebe su Quality Gate antes de publicar la imagen en Docker Hub y habilitar el despliegue a EC2. En `develop` y en los PR admitidos, el análisis se ejecuta sin esperar el Quality Gate. CI requiere el secreto `CI_POSTGRES_PASSWORD`.
 
 El [script de despliegue](.github/scripts/deploy-production.sh) descarga la imagen por SHA, bloquea la recreación manual con `DEPLOYMENT_READY` y **detiene la API anterior antes de migrar**. Luego ejecuta Alembic con la imagen candidata, inicia Uvicorn con un usuario sin privilegios y espera `/health`. Si la API queda saludable, persiste `IMAGE_TAG` y levanta el bloqueo en una sola escritura. El primer despliegue puede empezar sin esas variables en el `.env` del servidor porque el pipeline las proporciona a sus comandos.
 
