@@ -4,11 +4,12 @@ import re
 from datetime import UTC, datetime, timedelta
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response
+from fastapi import APIRouter, Body, Depends, Header, HTTPException, Query, Request, Response
 from pydantic import ValidationError
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from app.api import openapi as docs
 from app.api.dependencies import get_fabricacion_service
 from app.application.schemas.fabricacion_schema import (
     FabricacionRegistrada,
@@ -33,7 +34,23 @@ router = APIRouter(tags=["Notificaciones"])
 _HEX_SHA256 = re.compile(r"^[0-9a-fA-F]{64}$")
 
 
-@router.get("/fabricaciones/notificaciones/stock-bajo", response_model=NotificacionesStockListado)
+@router.get(
+    "/fabricaciones/notificaciones/stock-bajo", response_model=NotificacionesStockListado,
+    summary="Listar alertas de bajo stock",
+    description=(
+        "Rol `GERENTE_FABRICACION`. Ordena las alertas por stock actual dividido por el mínimo. "
+        "En HTTP consulta el listado paginado de Notificaciones; en mock devuelve el escenario local."
+    ),
+    responses={
+        200: docs.ejemplo({"items": [docs.ALERTA]}),
+        **docs.ERRORES_JWT,
+        422: docs.entrada_invalida("Filtros o rango UTC inválidos", "La fecha de inicio no puede ser posterior a la fecha de fin"),
+        503: docs.error(
+            "Notificaciones no disponible, respuesta inválida o urgencia indeterminada",
+            MSG_NOTIFICACIONES_NO_DISPONIBLE, notificacionId=docs.ALERTA_ID, motivo="El stock mínimo es cero",
+        ),
+    },
+)
 async def listar_notificaciones_stock(
     filtros: Annotated[FiltrosNotificacionesStock, Query()],
     service: FabricacionService = Depends(get_fabricacion_service),
@@ -47,9 +64,38 @@ async def listar_notificaciones_stock(
         raise DomainError(MSG_NOTIFICACIONES_NO_DISPONIBLE, 503) from exc
 
 
-@router.post("/fabricaciones/desde-notificacion", status_code=201)
+@router.post(
+    "/fabricaciones/desde-notificacion", status_code=201,
+    summary="Registrar desde una alerta",
+    description=(
+        "Rol `GERENTE_FABRICACION`. En mock admite el UUID de muestra si la demanda no está cubierta. "
+        "En HTTP consulta el UUID en Notificaciones y verifica el producto en Inventario, "
+        "pero rechaza el alta sin un plan de fabricación autorizado."
+    ),
+    responses={
+        201: docs.ejemplo({
+            "mensaje": "Orden de fabricación registrada correctamente", "id": docs.ORDEN_ID, "estado": "Registrada",
+        }),
+        **docs.ERRORES_JWT,
+        404: docs.error("UUID ausente del listado visible", "Notificación no encontrada"),
+        409: docs.error(
+            "Alerta usada o demanda cubierta",
+            "Ya existe una orden en curso que cubre la demanda de este producto",
+            ordenId=docs.ORDEN_ID, notificacionId=docs.ALERTA_ID, puedeMarcarComoAtendida=False,
+        ),
+        422: docs.entrada_invalida(
+            "UUID inválido, alerta incompatible, producto inválido o plan no disponible",
+            "No fue posible obtener los datos de la orden desde la notificación",
+            productoId="PT-00001", datosRequeridos=["tipoProducto", "cantidad", "especificaciones"],
+        ),
+        500: docs.ERROR_INTERNO,
+        503: docs.error("Fallo de Notificaciones o Inventario", MSG_NOTIFICACIONES_NO_DISPONIBLE),
+    },
+)
 async def desde_notificacion(
-    data: NotificacionFabricacionRequest,
+    data: Annotated[NotificacionFabricacionRequest, Body(openapi_examples={
+        "mock": {"summary": "Alerta del escenario mock", "value": {"notificacionId": docs.ALERTA_ID}},
+    })],
     service: FabricacionService = Depends(get_fabricacion_service),
     _: dict = Depends(require_roles("GERENTE_FABRICACION")),
 ) -> FabricacionRegistrada:
@@ -70,13 +116,47 @@ async def desde_notificacion(
     )
 
 
-@router.post("/notificaciones/callbacks", status_code=204)
+@router.post(
+    "/notificaciones/callbacks", status_code=204,
+    summary="Recibir un callback firmado",
+    description=(
+        "Autenticación HMAC con el secreto de callback. Se firma `X-Timestamp + '.' + cuerpo original`. "
+        "La marca debe estar en UTC y a no más de cinco minutos del servidor. Un reenvío aceptado del mismo ID "
+        "también devuelve 204. El receptor valida las firmas en mock y HTTP."
+    ),
+    openapi_extra={"requestBody": {"required": True, "content": {"application/json": {
+        "schema": NotificacionCallback.model_json_schema(),
+        "examples": {
+            "stock": {"summary": "Alerta de Inventario", "value": {
+                "id": docs.ALERTA_ID, "tipo": "STOCK_BAJO_PRODUCTO", "equipoEmisor": "inventario",
+                "equipoDestino": "fabricacion", "fechaRegistro": docs.FECHA, "mensaje": "Stock bajo",
+                "datos": {"productoId": "PT-00001", "nombre": "Cadena diamantada", "stockActual": 2, "stockMinimo": 10},
+            }},
+            "urgente": {"summary": "Condición urgente", "value": {
+                "id": docs.ALERTA_ID, "tipo": "CONDICION_URGENTE", "equipoEmisor": "fabricacion",
+                "equipoDestino": "fabricacion", "fechaRegistro": docs.FECHA, "mensaje": "Parada de línea",
+                "datos": {"codigoCondicion": "PARADA-01", "descripcion": "Parada de línea"},
+            }},
+        },
+    }}}},
+    responses={
+        204: {"description": "Entrega aceptada o UUID ya recibido, sin cuerpo"},
+        401: docs.error("Firma, marca temporal o UUID de cabecera inválidos", "Firma de notificación inválida"),
+        422: docs.entrada_invalida(
+            "Cabeceras ausentes o cuerpo inválido", "El cuerpo de la notificación no es válido",
+        ),
+        500: {"description": "Error interno de persistencia", "content": {"text/plain": {
+            "schema": {"type": "string"}, "example": "Internal Server Error",
+        }}},
+        503: docs.error("Secreto de callback ausente", "El secreto de callback de Notificaciones no está configurado"),
+    },
+)
 async def recibir_callback(
     request: Request,
     db: Session = Depends(get_db),
-    x_notification_id: str = Header(),
-    x_timestamp: str = Header(),
-    x_signature: str = Header(),
+    x_notification_id: str = Header(description="UUID que debe coincidir con id en el JSON", examples=[docs.ALERTA_ID]),
+    x_timestamp: str = Header(description="Fecha ISO 8601 en UTC; usa la hora actual al firmar", examples=[docs.FECHA]),
+    x_signature: str = Header(description="HMAC-SHA256 hexadecimal de 64 caracteres, calculado para cada entrega"),
 ) -> Response:
     secret = settings.notificaciones_callback_secret.get_secret_value()
     if not secret:

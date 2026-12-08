@@ -51,9 +51,9 @@ class ListadoNotificacionesResponse(BaseModel):
 
 
 class FiltrosNotificacionesStock(BaseModel):
-    leida: Literal["true", "false"] | None = None
-    desde: AwareDatetime | None = None
-    hasta: AwareDatetime | None = None
+    leida: Literal["true", "false"] | None = Field(default=None, description="Filtra por estado de lectura", examples=["false"])
+    desde: AwareDatetime | None = Field(default=None, description="Inicio inclusivo en UTC", examples=["2026-12-01T00:00:00Z"])
+    hasta: AwareDatetime | None = Field(default=None, description="Fin inclusivo en UTC", examples=["2026-12-07T23:59:59Z"])
 
     @field_validator("desde", "hasta", mode="before")
     @classmethod
@@ -103,9 +103,14 @@ class NotificacionCallback(BaseModel):
     tipo: Literal["CONDICION_URGENTE", "STOCK_BAJO_PRODUCTO"]
     equipoEmisor: str = Field(min_length=1)
     equipoDestino: Literal["fabricacion"]
-    fechaRegistro: datetime
+    fechaRegistro: datetime = Field(description="Fecha de registro expresada en UTC")
     mensaje: str = Field(min_length=1, max_length=200)
-    datos: dict[str, Any]
+    datos: dict[str, Any] = Field(
+        description=(
+            "CONDICION_URGENTE requiere codigoCondicion y descripcion. STOCK_BAJO_PRODUCTO requiere "
+            "productoId, nombre, stockActual y stockMinimo, y debe provenir de inventario."
+        ),
+    )
 
     @field_validator("fechaRegistro")
     @classmethod
