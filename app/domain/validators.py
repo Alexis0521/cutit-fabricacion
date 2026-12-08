@@ -140,7 +140,7 @@ def validar_datos_registro(
     valores_tipo = {t.value for t in TipoProducto}
     if not isinstance(tipo, str) or tipo not in valores_tipo:
         raise DomainError(MSG_TIPO_INVALIDO, 422)
-    if not isinstance(referencia, str):
+    if not isinstance(referencia, str) or len(referencia.strip()) > 100 or "\x00" in referencia:
         raise DomainError(MSG_REFERENCIA_INVALIDA, 422)
     cantidad = validar_cantidad(cantidad)
 

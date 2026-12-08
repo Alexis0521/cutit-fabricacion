@@ -27,14 +27,39 @@ from app.domain.validators import (
 class FabricacionCreate(BaseModel):
     """La validación de registro y sus mensajes pertenecen al dominio."""
 
-    model_config = ConfigDict(populate_by_name=True)
+    model_config = ConfigDict(
+        populate_by_name=True,
+        json_schema_extra={
+            "required": ["tipoProducto", "referenciaProducto", "cantidad", "especificaciones"],
+            "allOf": [{
+                "if": {"properties": {"tipoProducto": {"const": "Cuchilla"}}},
+                "then": {
+                    "required": ["formulaId"],
+                    "properties": {"formulaId": {"type": "string", "pattern": r"\S"}},
+                },
+                "else": {"properties": {"formulaId": {"type": "null"}}},
+            }],
+            "examples": [
+                {
+                    "tipoProducto": "Cadena", "referenciaProducto": "<codigo-PT-cadena>",
+                    "cantidad": 2, "especificaciones": {"paso": "3/8"},
+                },
+                {
+                    "tipoProducto": "Cuchilla", "referenciaProducto": "<codigo-PT-cuchilla>",
+                    "formulaId": "<formulaId-confirmado>",
+                    "cantidad": 2, "especificaciones": {"espesor": "2 mm"},
+                },
+            ],
+        },
+    )
 
     tipo_producto: Any = Field(
         default=None, alias="tipoProducto", json_schema_extra={"examples": ["Cadena"]}
     )
     referencia_material: Any = Field(
-        default=None, alias="referenciaProducto", json_schema_extra={"examples": ["CAD-3/8-050"]}
+        default=None, alias="referenciaProducto", json_schema_extra={"examples": ["<codigo-PT-confirmado>"], "maxLength": 100}
     )
+    formula_id: str | None = Field(default=None, alias="formulaId", description="Obligatorio para Cuchilla")
     cantidad: Any = Field(default=None, json_schema_extra={"examples": [20]})
     especificaciones: Any = Field(
         default=None, json_schema_extra={"examples": [{"paso": "3/8", "calibre": "0.050"}]}
@@ -70,6 +95,8 @@ class FabricacionUpdate(BaseModel):
     @model_validator(mode="before")
     @classmethod
     def rechazar_campos_inmutables(cls, datos: Any) -> Any:
+        if isinstance(datos, dict) and {"formulaId", "formula_id"}.intersection(datos):
+            raise DomainError("La fórmula no se puede modificar", 422)
         inmutables = {
             "id", "tipoProducto", "tipo_producto", "referenciaProducto",
             "referencia_material", "referencia_producto",
@@ -208,6 +235,7 @@ class MovimientosDetalle(BaseModel):
 
 
 class FabricacionDetalle(FabricacionRead, OrdenListado):
+    formulaId: str | None = None
     insumosTerceros: list[dict[str, Any]]
     sincronizacionInventario: EstadoSincronizacion
     materialesPrevistos: list[MaterialDetalle]

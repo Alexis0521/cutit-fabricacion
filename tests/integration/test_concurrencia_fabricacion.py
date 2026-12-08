@@ -164,7 +164,6 @@ def test_hu09_serializa_dos_notificaciones_distintas_para_la_misma_demanda(postg
             servicio._obtener_datos_desde_notificacion = AsyncMock(
                 return_value=DatosOrden(TipoProducto.CADENA, "CAD-1", 8, {"paso": "3/8"}),
             )
-            servicio._validar_material_y_formula_notificacion = AsyncMock()
             if origen == primera:
                 buscar = servicio.repo.buscar_orden_que_cubre_demanda
 
@@ -236,6 +235,9 @@ def test_hu02_persiste_reclamo_sin_bloqueos_e_impide_envios_concurrentes(postgre
                 assert orden.estado == EstadoFabricacion.CERRADA
                 assert orden.sincronizacion == EstadoSincronizacion.NO_SINCRONIZADO
                 evidencia = orden.ingreso_inventario if movimiento == "ingresar" else orden.salida_inventario
+                prefijo = "FI-" if movimiento == "ingresar" else "FS-"
+                referencia = evidencia["intentos"][-1]["referencia"]
+                assert referencia.startswith(prefijo) and len(referencia) == 25
                 assert evidencia["intentos"][-1]["estado"] == "incierto"
                 with pytest.raises(DomainError) as segundo_cierre:
                     await segundo.cerrar(orden_id, datos)
@@ -336,12 +338,10 @@ def test_operaciones_comparten_bloqueo_de_demanda(
     def operar(operacion, primero):
         with Session(postgres) as db:
             servicio = FabricacionService(db)
-            servicio._consultar_material = AsyncMock()
             servicio._consultar_formula = AsyncMock(return_value=FORMULA)
             servicio._obtener_datos_desde_notificacion = AsyncMock(
                 return_value=DatosOrden(TipoProducto.CADENA, "CAD-1", 8, {"paso": "3/8"}),
             )
-            servicio._validar_material_y_formula_notificacion = AsyncMock()
             if primero:
                 guardar = servicio.repo.save
 

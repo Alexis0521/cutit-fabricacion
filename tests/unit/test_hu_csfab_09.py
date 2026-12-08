@@ -46,19 +46,16 @@ def service(monkeypatch):
                                        {"CAD-1": "PT-00001", "CAD-2": "PT-00001"}])
 async def test_http_no_deduce_datos_de_planificacion(service, monkeypatch, referencias):
     monkeypatch.setattr(settings, "inventario_producto_por_referencia", referencias)
-    service._validar_material_y_formula_notificacion = AsyncMock()
+    service.materiales.obtener_formula = AsyncMock()
     with pytest.raises(DomainError) as error:
         await service.registrar_desde_notificacion(NOTIFICACION_STOCK_MOCK.id)
 
     assert error.value.status_code == 422
     requeridos = error.value.extra["datosRequeridos"]
     assert requeridos[:3] == ["tipoProducto", "cantidad", "especificaciones"]
-    assert ("referenciaProducto" in requeridos) == (len(referencias) != 1)
+    assert requeridos == ["tipoProducto", "cantidad", "especificaciones"]
     service.inventario.consultar_disponibilidad.assert_awaited_once_with("PT-00001")
-    if len(referencias) == 1:
-        service._validar_material_y_formula_notificacion.assert_awaited_once_with("CAD-1")
-    else:
-        service._validar_material_y_formula_notificacion.assert_not_awaited()
+    service.materiales.obtener_formula.assert_not_awaited()
     service.repo.save.assert_not_called()
 
 
@@ -83,24 +80,6 @@ async def test_fallo_del_listado_es_503_y_no_un_uuid_inexistente(service):
     with pytest.raises(DomainError) as error:
         await service.registrar_desde_notificacion(NOTIFICACION_STOCK_MOCK.id)
     assert error.value.status_code == 503
-    service.repo.save.assert_not_called()
-
-
-@pytest.mark.anyio
-@pytest.mark.parametrize(
-    "estado", ["BORRADOR", "EVALUANDO_PATENTE", "RECHAZADA_POR_INFRACCION", "DESCONTINUADA", None],
-)
-async def test_mock_rechaza_formula_no_aprobada(monkeypatch, estado):
-    monkeypatch.setattr(settings, "external_mode", "mock")
-    service = FabricacionService(Mock())
-    service.materiales.obtener_formula = AsyncMock(return_value={"estado": estado})
-    service.repo.save = Mock()
-    service.repo.verificar_notificacion_no_registrada = Mock()
-    service.repo.verificar_notificacion_previa = Mock()
-    with pytest.raises(DomainError) as error:
-        await service.registrar_desde_notificacion(NOTIFICACION_STOCK_MOCK.id)
-    assert error.value.status_code == 422
-    assert error.value.extra["campo"] == "formula"
     service.repo.save.assert_not_called()
 
 
@@ -161,34 +140,6 @@ def test_swagger_mock_registra_y_una_segunda_llamada_detecta_demanda_cubierta(mo
         engine.dispose()
 
 @pytest.mark.anyio
-@pytest.mark.parametrize(
-    ("metodo", "campo"),
-    [("obtener_material", "referenciaProducto"), ("obtener_formula", "formula")],
-)
-@pytest.mark.parametrize("indisponible", [False, True])
-async def test_mock_conserva_errores_de_materiales(monkeypatch, metodo, campo, indisponible):
-    monkeypatch.setattr(settings, "external_mode", "mock")
-    service = FabricacionService(Mock())
-    service.repo.verificar_notificacion_no_registrada = Mock()
-    service.repo.verificar_notificacion_previa = Mock()
-    service.repo.save = Mock()
-    request = httpx.Request("GET", "http://materiales/consulta")
-    fallo = (
-        httpx.ConnectError("Servicio no disponible", request=request)
-        if indisponible else
-        httpx.HTTPStatusError("Recurso ausente", request=request,
-                              response=httpx.Response(404, request=request))
-    )
-    setattr(service.materiales, metodo, AsyncMock(side_effect=fallo))
-    with pytest.raises(DomainError) as error:
-        await service.registrar_desde_notificacion(NOTIFICACION_STOCK_MOCK.id)
-    assert error.value.status_code == (503 if indisponible else 422)
-    if not indisponible:
-        assert error.value.extra["campo"] == campo
-    service.repo.save.assert_not_called()
-
-
-@pytest.mark.anyio
 @pytest.mark.parametrize("status", [401, 404, 500, 503])
 async def test_error_http_del_listado_no_equivale_a_notificacion_ausente(service, status):
     request = httpx.Request("GET", "http://notificaciones/notificaciones/estado")
@@ -218,29 +169,15 @@ async def test_mock_no_duplica_demanda_cubierta_por_otra_orden(monkeypatch):
     service.repo.save.assert_not_called()
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("modo", ["http", "mock"])
-async def test_formula_aprobada_pero_incompleta_no_permite_registro(service, monkeypatch, modo):
-    monkeypatch.setattr(settings, "external_mode", modo)
-    monkeypatch.setattr(settings, "inventario_producto_por_referencia", {"CAD-1": "PT-00001"})
-    service._consultar_formula = AsyncMock(return_value={"estado": "APROBADA", "items": []})
-    service.repo.bloquear_demanda = Mock()
-    with pytest.raises(DomainError) as error:
-        await service.registrar_desde_notificacion(NOTIFICACION_STOCK_MOCK.id)
-    assert error.value.status_code == 422
-    assert error.value.extra["campo"] == "formula"
-    service.repo.bloquear_demanda.assert_not_called()
-    service.repo.save.assert_not_called()
-
-@pytest.mark.anyio
 async def test_hu09_rechaza_cantidad_fuera_del_rango_antes_de_persistir(service):
     service._obtener_datos_desde_notificacion = AsyncMock(return_value=DatosOrden(
         TipoProducto.CADENA, "CAD-1", 2**31, {"paso": "3/8"},
     ))
-    service._validar_material_y_formula_notificacion = AsyncMock()
+    service.materiales.obtener_formula = AsyncMock()
     with pytest.raises(DomainError) as fallo:
         await service.registrar_desde_notificacion(NOTIFICACION_STOCK_MOCK.id)
     assert fallo.value.status_code == 422
     assert fallo.value.message == "No fue posible obtener los datos de la orden desde la notificación"
     assert fallo.value.extra["campo"] == "cantidad"
-    service._validar_material_y_formula_notificacion.assert_not_awaited()
+    service.materiales.obtener_formula.assert_not_awaited()
     service.repo.save.assert_not_called()
