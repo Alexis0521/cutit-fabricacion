@@ -13,6 +13,7 @@ __pycache__/
 
 # Permitir plantilla de configuración
 !.env.example
+/docker-compose.http.yml
 
 # Pytest y cobertura
 .pytest_cache/

@@ -43,6 +43,8 @@ class FabricacionModel(Base):
     )
     estado: Mapped[EstadoFabricacion] = mapped_column(SAEnum(EstadoFabricacion), nullable=False)
     sincronizacion: Mapped[EstadoSincronizacion] = mapped_column(SAEnum(EstadoSincronizacion), nullable=False)
+    ensamblaje_cadena: Mapped[bool] = mapped_column(Boolean, server_default=false(), nullable=False)
+    formula_id: Mapped[str | None] = mapped_column(Text, nullable=True)
     formula_version: Mapped[str | None] = mapped_column(String(100), nullable=True)
     formula_snapshot: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     modo_produccion: Mapped[str | None] = mapped_column(String(4), nullable=True)

@@ -55,7 +55,15 @@ MSG_CIERRE_PENDIENTE = "Orden cerrada; pendiente de sincronización con Inventar
 MSG_SINCRONIZADA = "Orden sincronizada con Inventario"
 
 
-@router.post("", response_model=FabricacionRegistrada, status_code=201)
+@router.post(
+    "", response_model=FabricacionRegistrada, status_code=201,
+    openapi_extra={"requestBody": {"required": True}},
+    responses={
+        404: {"description": "Fórmula de cuchilla inexistente"},
+        409: {"description": "La fórmula no está aprobada o no se pudo confirmar"},
+        503: {"description": "Materiales o Inventario no está disponible"},
+    },
+)
 async def registrar(
     data: FabricacionCreate | None = None,
     service: FabricacionService = Depends(get_fabricacion_service),
@@ -118,7 +126,11 @@ def modificar(
 @router.post(
     "/{fabricacion_id}/validacion",
     response_model=ValidacionResult,
-    responses={409: {"model": ValidacionError}},
+    responses={
+        404: {"description": "Orden o fórmula inexistente"},
+        409: {"model": ValidacionError, "description": "Faltantes, datos incompatibles o ensamblaje bloqueado"},
+        503: {"description": "Materiales o Inventario no está disponible"},
+    },
 )
 async def validar(
     fabricacion_id: OrdenId,
@@ -158,7 +170,14 @@ async def validar(
     )
 
 
-@router.patch("/{fabricacion_id}/inicio", response_model=InicioResult)
+@router.patch(
+    "/{fabricacion_id}/inicio", response_model=InicioResult,
+    responses={
+        404: {"description": "Orden o fórmula inexistente"},
+        409: {"description": "Transición, fórmula o ensamblaje bloqueado"},
+        503: {"description": "Materiales no está disponible"},
+    },
+)
 async def iniciar(
     fabricacion_id: OrdenId,
     service: FabricacionService = Depends(get_fabricacion_service),
@@ -184,7 +203,14 @@ async def iniciar(
     )
 
 
-@router.get("/{fabricacion_id}/formula", response_model=FormulaRead)
+@router.get(
+    "/{fabricacion_id}/formula", response_model=FormulaRead,
+    responses={
+        404: {"description": "Orden o fórmula inexistente, incluido ensamblaje sin fórmula propia"},
+        409: {"description": "Fórmula incompleta o ambigua"},
+        503: {"description": "Materiales no está disponible"},
+    },
+)
 async def formula(
     fabricacion_id: OrdenId,
     service: FabricacionService = Depends(get_fabricacion_service),
@@ -202,6 +228,11 @@ async def formula(
     "/{fabricacion_id}/cierre",
     response_model=CierreResult,
     summary="Cerrar una orden de fabricación (HU_CSFAB_02)",
+    responses={
+        200: {"description": "Orden cerrada, con sincronización confirmada o pendiente"},
+        404: {"description": "Orden inexistente"},
+        409: {"description": "Cierre bloqueado por estado, modo o plan de ensamblaje"},
+    },
 )
 async def cerrar(
     fabricacion_id: OrdenIdExistente,
@@ -230,6 +261,11 @@ async def cerrar(
     "/{fabricacion_id}/sincronizacion",
     response_model=CierreResult,
     summary="Reintentar la sincronización de una orden cerrada con Inventario",
+    responses={
+        404: {"description": "Orden inexistente"},
+        409: {"description": "Reintento bloqueado por estado o plan de ensamblaje"},
+        503: {"description": "Inventario no confirma movimientos o se requiere conciliación"},
+    },
 )
 async def sincronizar(
     fabricacion_id: OrdenIdExistente,

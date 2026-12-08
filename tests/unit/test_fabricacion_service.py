@@ -48,7 +48,7 @@ def make_fabricacion(
 ) -> Fabricacion:
     return Fabricacion(
         referencia_material="MAT-1",
-        tipo_producto=TipoProducto.CADENA,
+        tipo_producto=TipoProducto.CUCHILLA,
         cantidad=3,
         estado=estado,
         sincronizacion=sincronizacion,
@@ -118,7 +118,8 @@ async def test_registrar_crea_y_guarda_una_orden_sin_suponer_formula_embebida(ma
 
     result = await service.registrar(datos_validos())
 
-    materiales.obtener_material.assert_awaited_once_with("CAD-3/8-050")
+    materiales.obtener_material.assert_not_awaited()
+    materiales.obtener_formula.assert_not_awaited()
     repository.save.assert_called_once()
     saved = repository.save.call_args.args[0]
     assert result is saved
@@ -178,7 +179,7 @@ async def test_registrar_no_interpreta_estado_de_formula_desde_material(
     await service.registrar(datos_validos())
 
     repository.save.assert_called_once()
-    materiales.obtener_formula.assert_awaited_once_with("CAD-3/8-050")
+    materiales.obtener_formula.assert_not_awaited()
 
 
 @pytest.mark.anyio
@@ -189,13 +190,13 @@ async def test_registrar_no_exige_formula_anidada_en_material(make_service):
     await service.registrar(datos_validos())
 
     repository.save.assert_called_once()
-    materiales.obtener_formula.assert_awaited_once_with("CAD-3/8-050")
+    materiales.obtener_formula.assert_not_awaited()
 
 
 @pytest.mark.anyio
 async def test_registrar_referencia_inexistente_devuelve_422(make_service):
-    service, repository, materiales, _ = make_service()
-    materiales.obtener_material.side_effect = respuesta_http(404)
+    service, repository, _, inventario = make_service()
+    inventario.consultar_disponibilidad.side_effect = respuesta_http(404)
 
     with pytest.raises(DomainError) as error:
         await service.registrar(datos_validos())
@@ -211,16 +212,17 @@ async def test_registrar_referencia_inexistente_devuelve_422(make_service):
 async def test_registrar_http_bloquea_referencia_sin_vinculo_confirmado(
     make_service, monkeypatch
 ):
-    service, repository, materiales, _ = make_service()
+    service, repository, materiales, _ = make_service(make_fabricacion())
+    repository.get.return_value.referencia_material = "CU-1"
     monkeypatch.setattr(settings, "external_mode", "http")
     monkeypatch.setattr(settings, "materiales_nombre_formula_es_referencia", False)
-    materiales.buscar_formulas.return_value = [{"formulaId": "form-001", "nombre": "CAD-3/8-050"}]
+    materiales.buscar_formulas.return_value = [{"formulaId": "form-001", "nombre": "CU-1"}]
 
     with pytest.raises(DomainError, match="No se pudo confirmar") as error:
-        await service.registrar(datos_validos())
+        await service.formula("ORD-000123")
 
     assert error.value.status_code == 409
-    materiales.buscar_formulas.assert_awaited_once_with("CAD-3/8-050")
+    materiales.buscar_formulas.assert_awaited_once_with("CU-1")
     materiales.obtener_material.assert_not_awaited()
     repository.save.assert_not_called()
 
@@ -238,10 +240,10 @@ async def test_registrar_http_bloquea_referencia_sin_vinculo_confirmado(
 )
 async def test_registrar_materiales_no_disponible_devuelve_503(make_service, falla):
     service, repository, materiales, _ = make_service()
-    materiales.obtener_material.side_effect = falla
+    materiales.obtener_formula.side_effect = falla
 
     with pytest.raises(DomainError) as error:
-        await service.registrar(datos_validos())
+        await service.registrar(datos_validos(tipoProducto="Cuchilla", formulaId="form-001"))
 
     assert (error.value.status_code, error.value.message) == (
         503,
@@ -253,10 +255,10 @@ async def test_registrar_materiales_no_disponible_devuelve_503(make_service, fal
 @pytest.mark.anyio
 async def test_registrar_respuesta_de_materiales_inesperada_devuelve_503(make_service):
     service, repository, materiales, _ = make_service()
-    materiales.obtener_material.return_value = ["no", "es", "un", "objeto"]
+    materiales.obtener_formula.return_value = ["no", "es", "un", "objeto"]
 
     with pytest.raises(DomainError) as error:
-        await service.registrar(datos_validos())
+        await service.registrar(datos_validos(tipoProducto="Cuchilla", formulaId="form-001"))
 
     assert error.value.status_code == 503
     repository.save.assert_not_called()
@@ -747,7 +749,8 @@ async def test_iniciar_obtiene_formula_aprobada_y_guarda_transicion(make_service
     assert result is entity
     assert entity.estado == EstadoFabricacion.EN_PROCESO
     assert entity.formula_version == "2"
-    assert entity.formula_snapshot == FORMULA
+    assert entity.formula_snapshot["items"] == FORMULA["items"]
+    assert entity.formula_snapshot["planConsumo"][0]["cantidad"] == "300"
     assert entity.started_at is not None
     repository.save.assert_called_once_with(entity)
 
@@ -958,15 +961,16 @@ async def test_iniciar_http_bloquea_formula_ambigua_o_parcial(
 async def test_registrar_http_rechaza_material_id_y_busqueda_vacia(
     make_service, monkeypatch, referencia
 ):
-    service, repository, materiales, _ = make_service()
+    service, repository, materiales, _ = make_service(make_fabricacion())
     monkeypatch.setattr(settings, "external_mode", "http")
     monkeypatch.setattr(settings, "materiales_nombre_formula_es_referencia", True)
+    repository.get.return_value.referencia_material = referencia
     materiales.buscar_formulas.return_value = []
 
     with pytest.raises(DomainError) as error:
-        await service.registrar(datos_validos(referenciaProducto=referencia))
+        await service.formula("ORD-000123")
 
-    assert error.value.status_code == 422
+    assert error.value.status_code == 404
     if referencia == "mat-001":
         materiales.buscar_formulas.assert_not_awaited()
     materiales.obtener_material.assert_not_awaited()
@@ -1002,19 +1006,6 @@ async def test_http_mapea_detalle_y_solo_inicia_si_esta_aprobada(
         ],
     }
 
-    if estado == "APROBADA":
-        await service.registrar(datos_validos())
-        repository.save.assert_called_once()
-    else:
-        with pytest.raises(DomainError, match="aún no está aprobada") as error:
-            await service.registrar(datos_validos())
-        assert error.value.status_code == 409
-        repository.save.assert_not_called()
-    materiales.obtener_material.assert_not_awaited()
-    materiales.obtener_formula.assert_awaited_once_with("form-002")
-    materiales.obtener_formula.reset_mock()
-    repository.save.reset_mock()
-
     assert await service.formula(entity.id) == {
         "referenciaProducto": "CAD-3/8-050",
         "insumos": [
@@ -1048,7 +1039,8 @@ async def test_http_mapea_detalle_y_solo_inicia_si_esta_aprobada(
 @pytest.mark.anyio
 @pytest.mark.parametrize("id_detalle", ["form-002", "form-003"])
 async def test_http_confirma_mapeo_configurado_en_el_detalle(make_service, monkeypatch, id_detalle):
-    service, repository, materiales, _ = make_service()
+    service, repository, materiales, _ = make_service(make_fabricacion())
+    repository.get.return_value.referencia_material = "CAD-3/8-050"
     monkeypatch.setattr(settings, "external_mode", "http")
     monkeypatch.setattr(settings, "materiales_formula_por_referencia", {"CAD-3/8-050": "form-002"})
     materiales.buscar_formulas.side_effect = respuesta_http(400)
@@ -1057,15 +1049,15 @@ async def test_http_confirma_mapeo_configurado_en_el_detalle(make_service, monke
         "nombre": "Mezcla de corte",
         "estado": "APROBADA",
         "version": 1,
-        "componentes": [],
+        "componentes": [{"sku": "MP-00001", "nombre": "Acero", "cantidad": 1, "unidadMedida": "g"}],
     }
 
     if id_detalle == "form-002":
-        await service.registrar(datos_validos())
-        repository.save.assert_called_once()
+        await service.formula("ORD-000123")
+        repository.save.assert_not_called()
     else:
         with pytest.raises(DomainError, match="No se pudo confirmar"):
-            await service.registrar(datos_validos())
+            await service.formula("ORD-000123")
         repository.save.assert_not_called()
 
     materiales.buscar_formulas.assert_awaited_once_with("CAD-3/8-050")
@@ -1262,7 +1254,8 @@ async def test_cierre_parcial_reintenta_solo_la_linea_rechazada(make_service, mo
     assert entity.sincronizacion == EstadoSincronizacion.NO_SINCRONIZADO
     assert entity.ingreso_inventario["estado"] == "confirmado"
     assert entity.salida_inventario["lineas"] == [tercero]
-    inventario.descontar.assert_awaited_once_with(entity.id, fecha, [materia, tercero])
+    ref_lote = entity.salida_inventario["referenciaLote"]
+    inventario.descontar.assert_awaited_once_with(ref_lote, fecha, [materia, tercero])
     materiales.obtener_formula.assert_not_awaited()
     assert repository.save_cierre.call_count >= 5
 
@@ -1271,8 +1264,8 @@ async def test_cierre_parcial_reintenta_solo_la_linea_rechazada(make_service, mo
     assert error.value.status_code == 409
 
     await service.sincronizar(entity.id)
-    inventario.ingresar.assert_awaited_once_with(entity.id, fecha, "PT-00001", 3)
-    inventario.descontar.assert_awaited_with(entity.id, fecha, [tercero])
+    inventario.ingresar.assert_awaited_once_with(entity.ingreso_inventario["referencia"], fecha, "PT-00001", 3)
+    inventario.descontar.assert_awaited_with(ref_lote, fecha, [tercero])
     assert entity.salida_inventario["confirmadas"] == [materia, tercero]
     assert entity.sincronizacion == EstadoSincronizacion.SINCRONIZADO
 
@@ -1582,3 +1575,105 @@ async def test_formula_http_usa_unidades_exactas_y_version_entera(
         iniciada = await service.iniciar(orden.id, {"role": "GERENTE_FABRICACION"})
         assert iniciada.formula_version == str(version)
         assert iniciada.estado == EstadoFabricacion.EN_PROCESO
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("nueva", [True, False])
+@pytest.mark.parametrize(("estado", "operacion"), [
+    (EstadoFabricacion.REGISTRADA, "validar"),
+    (EstadoFabricacion.VALIDADA, "iniciar"),
+    (EstadoFabricacion.EN_PROCESO, "cerrar"),
+    (EstadoFabricacion.CERRADA, "sincronizar"),
+])
+async def test_cadena_http_no_avanza_ni_envia_movimientos(make_service, monkeypatch, nueva, estado, operacion):
+    monkeypatch.setattr(settings, "external_mode", "http")
+    orden = make_fabricacion(
+        estado=estado, sincronizacion=EstadoSincronizacion.NO_SINCRONIZADO,
+        formula_snapshot=None if nueva else FORMULA,
+    )
+    orden.tipo_producto = TipoProducto.CADENA
+    orden.ensamblaje_cadena = nueva
+    orden.modo_produccion = "http"
+    servicio, repo, materiales, inventario = make_service(orden)
+    args = {
+        "validar": (), "iniciar": ({"role": "GERENTE_FABRICACION"},),
+        "cerrar": (DATOS_CIERRE,), "sincronizar": (),
+    }
+    with pytest.raises(DomainError, match="componentes y descuentos verificados") as error:
+        await getattr(servicio, operacion)(orden.id, *args[operacion])
+    assert error.value.status_code == 409
+    assert orden.estado == estado
+    repo.save.assert_not_called()
+    repo.save_cierre.assert_not_called()
+    materiales.obtener_formula.assert_not_awaited()
+    inventario.consultar_disponibilidad.assert_not_awaited()
+    inventario.ingresar.assert_not_awaited()
+    inventario.descontar.assert_not_awaited()
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(("por_unidad", "esperada"), [("0.335", "1.01"), ("0.25", "0.75")])
+async def test_plan_normalizado_se_usa_en_validacion_detalle_inicio_y_cierre(
+    make_service, por_unidad, esperada,
+):
+    orden = make_fabricacion(insumos_terceros=[])
+    servicio, _, materiales, inventario = make_service(orden)
+    materiales.obtener_formula.return_value = {
+        **FORMULA, "items": [{**FORMULA["items"][0], "cantidad": por_unidad}],
+    }
+    inventario.consultar_disponibilidad.return_value = {"disponible": esperada, "unidadMedida": "g"}
+    _, faltantes = await servicio.validar(orden.id)
+    assert not faltantes
+    assert orden.formula_snapshot["planConsumo"][0]["cantidad"] == esperada
+    assert str(servicio.detalle(orden.id).materialesPrevistos[0].cantidad) == esperada
+    await servicio.iniciar(orden.id, {"role": "GERENTE_FABRICACION"})
+    await servicio.cerrar(orden.id, DATOS_CIERRE)
+    assert inventario.descontar.await_args.args[2] == [{"codigo": "ACERO", "cantidad": esperada}]
+    assert str(servicio.detalle(orden.id).materialesConsumidos[0].cantidad) == esperada
+
+
+@pytest.mark.parametrize(("valores", "unidad", "esperada"), [
+    (["0.004", "0.004"], "g", "0.02"),
+    (["0.003"], "g", None),
+    (["0.5"], "und", None),
+    (["NaN"], "kg", None),
+    (["Infinity"], "kg", None),
+    (["1", "1"], "und", "6"),
+])
+def test_plan_consolida_antes_de_normalizar_y_rechaza_cantidades_invalidas(
+    make_service, valores, unidad, esperada,
+):
+    servicio, _, _, _ = make_service()
+    formula = {"items": [
+        {**FORMULA["items"][0], "cantidad": valor, "unidad": unidad} for valor in valores
+    ]}
+    if esperada is None:
+        with pytest.raises(DomainError) as error:
+            servicio._plan_consumo(formula, 3, [])
+        assert error.value.status_code == 409
+    else:
+        assert servicio._plan_consumo(formula, 3, [])[0]["cantidad"] == esperada
+
+
+@pytest.mark.anyio
+async def test_cierre_historico_no_redondea_una_captura_ya_iniciada(make_service):
+    captura = {**FORMULA, "items": [{**FORMULA["items"][0], "cantidad": 0.335}]}
+    orden = make_fabricacion(estado=EstadoFabricacion.EN_PROCESO, formula_snapshot=captura)
+    servicio, _, _, inventario = make_service(orden)
+    await servicio.cerrar(orden.id, DATOS_CIERRE)
+    assert orden.formula_snapshot == captura
+    assert orden.sincronizacion == EstadoSincronizacion.NO_SINCRONIZADO
+    inventario.ingresar.assert_not_awaited()
+    inventario.descontar.assert_not_awaited()
+
+
+@pytest.mark.anyio
+async def test_inicio_historico_incompatible_preserva_captura(make_service):
+    captura = {**FORMULA, "items": [{**FORMULA["items"][0], "cantidad": 0.335}]}
+    orden = make_fabricacion(estado=EstadoFabricacion.VALIDADA, formula_snapshot=captura)
+    servicio, repo, materiales, _ = make_service(orden)
+    materiales.obtener_formula.return_value = captura
+    with pytest.raises(DomainError, match="conciliaci") as error:
+        await servicio.iniciar(orden.id, {"role": "GERENTE_FABRICACION"})
+    assert error.value.status_code == 409
+    assert orden.estado == EstadoFabricacion.VALIDADA
+    assert orden.formula_snapshot == captura
+    repo.save.assert_not_called()

@@ -5,6 +5,7 @@ htmlcov/
 .venv/
 .env
 .env.*
+docker-compose.http.yml
 .env-deploy.*
 .compose-deploy.*
 test.db

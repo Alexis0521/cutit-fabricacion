@@ -1,3 +1,4 @@
+from decimal import Decimal
 from urllib.parse import quote
 
 import httpx
@@ -63,7 +64,7 @@ class MaterialesClient:
                 headers={"X-API-Key": api_key},
             )
             response.raise_for_status()
-            payload = response.json()
+            payload = response.json(parse_float=Decimal)
             if not isinstance(payload, dict):
                 raise TypeError("Materiales devolvió una respuesta inválida")
             return payload
