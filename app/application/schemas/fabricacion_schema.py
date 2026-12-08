@@ -54,22 +54,28 @@ class FabricacionCreate(BaseModel):
     )
 
     tipo_producto: Any = Field(
-        default=None, alias="tipoProducto", json_schema_extra={"examples": ["Cadena"]}
+        default=None, alias="tipoProducto", description="Cadena o Cuchilla", json_schema_extra={"examples": ["Cadena"]}
     )
     referencia_material: Any = Field(
-        default=None, alias="referenciaProducto", json_schema_extra={"examples": ["<codigo-PT-confirmado>"], "maxLength": 100}
+        default=None, alias="referenciaProducto", description="Código de producto terminado en Inventario",
+        json_schema_extra={"examples": ["<codigo-PT-confirmado>"], "maxLength": 100}
     )
-    formula_id: str | None = Field(default=None, alias="formulaId", description="Obligatorio para Cuchilla")
-    cantidad: Any = Field(default=None, json_schema_extra={"examples": [20]})
+    cantidad: Any = Field(default=None, description="Cantidad entera positiva de la orden", json_schema_extra={"examples": [20]})
     especificaciones: Any = Field(
-        default=None, json_schema_extra={"examples": [{"paso": "3/8", "calibre": "0.050"}]}
+        default=None, description="Objeto con al menos un atributo técnico no vacío",
+        json_schema_extra={"examples": [{"paso": "3/8", "calibre": "0.050"}]}
+    )
+    formula_id: str | None = Field(
+        default=None, alias="formulaId",
+        description="Identificador de fórmula aprobada. Obligatorio para Cuchilla; omitir para Cadena.",
     )
     insumos_terceros: Any = Field(
         default=None,
         alias="insumosTerceros",
+        description="Opcional. Motosierra o Kit complementario, con cantidad entera positiva",
         json_schema_extra={"examples": [[{"tipo": "Motosierra", "cantidad": 20}]]},
     )
-    observaciones: Any = Field(default=None, json_schema_extra={"examples": ["texto"]})
+    observaciones: Any = Field(default=None, description="Texto opcional de hasta 250 caracteres")
 
 
 class FabricacionRegistrada(BaseModel):
@@ -81,11 +87,14 @@ class FabricacionRegistrada(BaseModel):
 class FabricacionUpdate(BaseModel):
     model_config = ConfigDict(extra="forbid", populate_by_name=True)
 
-    cantidad: int | None = None
-    especificaciones: dict[str, Any] | None = None
-    especificaciones_tecnicas: str | None = None
-    insumos_terceros: list[dict[str, Any]] | None = Field(default=None, alias="insumosTerceros")
-    observaciones: str | None = None
+    cantidad: int | None = Field(default=None, description="Nueva cantidad solicitada, como entero positivo")
+    especificaciones: dict[str, Any] | None = Field(default=None, description="Nuevas especificaciones técnicas")
+    especificaciones_tecnicas: str | None = Field(default=None, description="Texto técnico heredado")
+    insumos_terceros: list[dict[str, Any]] | None = Field(
+        default=None, alias="insumosTerceros",
+        description="Nueva lista de insumos declarados. También se admite insumos_terceros como nombre heredado.",
+    )
+    observaciones: str | None = Field(default=None, description="Nueva observación de la orden")
 
     _cantidad_positiva = field_validator("cantidad", mode="before")(validar_cantidad)
     _atributos_tecnicos = field_validator("especificaciones", mode="before")(validar_especificaciones)
@@ -122,30 +131,30 @@ class FabricacionUpdate(BaseModel):
 class FabricacionRead(BaseModel):
     model_config = ConfigDict(from_attributes=True)
     id: str
-    referencia_material: str
-    tipo_producto: TipoProducto
+    referencia_material: str = Field(description="Nombre heredado de referenciaProducto en el detalle")
+    tipo_producto: TipoProducto = Field(description="Nombre heredado de tipoProducto en el detalle")
     cantidad: int
     observaciones: str | None
     estado: EstadoFabricacion
-    sincronizacion: EstadoSincronizacion
+    sincronizacion: EstadoSincronizacion = Field(description="Nombre heredado de sincronizacionInventario en el detalle")
     formula_version: str | None
     created_at: datetime
     started_at: datetime | None
     closed_at: datetime | None
     sync_attempts: int
     especificaciones: dict[str, Any]
-    insumos_terceros: list[dict[str, Any]]
+    insumos_terceros: list[dict[str, Any]] = Field(description="Nombre heredado de insumosTerceros en el detalle")
 
 
 class ConsultaFabricaciones(BaseModel):
-    estado: str | None = None
-    tipoProducto: str | None = None
-    referenciaProducto: str | None = None
-    fechaDesde: str | None = None
-    fechaHasta: str | None = None
-    modo: str | None = None
-    pagina: int | None = Field(default=None, ge=1)
-    page: int | None = Field(default=None, ge=1)
+    estado: str | None = Field(default=None, description="Registrada, Validada, En Proceso o Cerrada", examples=["Registrada"])
+    tipoProducto: str | None = Field(default=None, description="Cadena o Cuchilla", examples=["Cuchilla"])
+    referenciaProducto: str | None = Field(default=None, description="Coincidencia exacta", examples=["PT-00002"])
+    fechaDesde: str | None = Field(default=None, description="Desde AAAA-MM-DD inclusive en la zona de negocio", examples=["2026-12-01"])
+    fechaHasta: str | None = Field(default=None, description="Hasta AAAA-MM-DD inclusive en la zona de negocio", examples=["2026-12-07"])
+    modo: str | None = Field(default=None, description="urgencia u orden cronológico por defecto", examples=["urgencia"])
+    pagina: int | None = Field(default=None, ge=1, description="Página desde 1; por defecto 1", examples=[1])
+    page: int | None = Field(default=None, ge=1, description="Alias heredado que debe coincidir con pagina si se indican ambos")
 
     @staticmethod
     def _fecha(valor: str | None, campo: str) -> date | None:
@@ -244,10 +253,13 @@ class FabricacionDetalle(FabricacionRead, OrdenListado):
 
 
 class FabricacionCierre(BaseModel):
-    model_config = ConfigDict(populate_by_name=True)
+    model_config = ConfigDict(
+        populate_by_name=True,
+        json_schema_extra={"required": ["cantidadProducida", "fechaCierre"]},
+    )
 
-    cantidad_producida: Any = Field(default=None, alias="cantidadProducida")
-    fecha_cierre: Any = Field(default=None, alias="fechaCierre")
+    cantidad_producida: Any = Field(default=None, alias="cantidadProducida", description="Entero positivo igual a la cantidad original")
+    fecha_cierre: Any = Field(default=None, alias="fechaCierre", description="Fecha AAAA-MM-DD no futura")
 
 
 class CierreResult(FabricacionRead):

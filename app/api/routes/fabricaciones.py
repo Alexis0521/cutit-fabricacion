@@ -1,9 +1,10 @@
 import re
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException, Path, Query
+from fastapi import APIRouter, Body, Depends, HTTPException, Path, Query
 from fastapi.responses import JSONResponse
 
+from app.api import openapi as docs
 from app.api.dependencies import get_fabricacion_service
 from app.application.schemas.fabricacion_schema import (
     CierreResult,
@@ -36,14 +37,14 @@ PATRON_ORDEN_ID = (
     r"^(?:ORD-\d{6,}|[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-"
     r"[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$"
 )
-OrdenId = Annotated[str, Path(pattern=PATRON_ORDEN_ID, description="Ej.: ORD-000123")]
+OrdenId = Annotated[str, Path(pattern=PATRON_ORDEN_ID, description="Identificador ORD o UUID histórico", examples=[docs.ORDEN_ID])]
 
 
 # Para cierre/sincronización un id que no existe (aunque no tenga el formato ORD-nnnnnn)
 # debe responder 404 "No se encontró la orden", no un 422 de formato.
 OrdenIdExistente = Annotated[
     str,
-    Path(min_length=1, max_length=100, description="Ej.: ORD-000123"),
+    Path(min_length=1, max_length=100, description="Identificador ORD o UUID histórico", examples=[docs.ORDEN_ID]),
 ]
 
 MSG_ERROR_INESPERADO = "La operación no pudo completarse, intente nuevamente más tarde"
@@ -57,15 +58,30 @@ MSG_SINCRONIZADA = "Orden sincronizada con Inventario"
 
 @router.post(
     "", response_model=FabricacionRegistrada, status_code=201,
+    summary="Registrar una orden",
+    description=(
+        "Rol `FABRICANTE`. En HTTP se verifica el producto terminado en Inventario. "
+        "La cuchilla requiere `formulaId` de una fórmula APROBADA; la cadena se registra sin fórmula. "
+        "En mock las dependencias son simuladas. El fabricante se asigna desde `sub`."
+    ),
     openapi_extra={"requestBody": {"required": True}},
     responses={
-        404: {"description": "Fórmula de cuchilla inexistente"},
-        409: {"description": "La fórmula no está aprobada o no se pudo confirmar"},
-        503: {"description": "Materiales o Inventario no está disponible"},
+        201: docs.ejemplo({
+            "mensaje": "Orden de fabricación registrada correctamente", "id": docs.ORDEN_ID, "estado": "Registrada",
+        }),
+        **docs.ERRORES_JWT,
+        404: docs.error("Fórmula de cuchilla inexistente", "No existe una fórmula para esa referencia"),
+        409: docs.error("Fórmula no aprobada o no confirmada", "La fórmula de la referencia aún no está aprobada"),
+        422: docs.entrada_invalida(
+            "Cuerpo inválido o datos de registro incompatibles", "Faltan datos obligatorios",
+            faltantes=[{"campo": "formulaId", "mensaje": "El campo formulaId es obligatorio"}],
+        ),
+        500: docs.ERROR_INTERNO,
+        503: docs.error("Fallo de Materiales o Inventario", MSG_MATERIALES_NO_DISPONIBLE),
     },
 )
 async def registrar(
-    data: FabricacionCreate | None = None,
+    data: Annotated[FabricacionCreate | None, Body(openapi_examples=docs.REGISTRO_EJEMPLOS)] = None,
     service: FabricacionService = Depends(get_fabricacion_service),
     usuario: dict = Depends(require_roles("FABRICANTE")),
 ) -> FabricacionRegistrada:
@@ -95,10 +111,29 @@ async def registrar(
     )
 
 
-@router.patch("/{fabricacion_id}", response_model=ModificacionResult)
+@router.patch(
+    "/{fabricacion_id}", response_model=ModificacionResult,
+    summary="Modificar una orden",
+    description=(
+        "Roles `FABRICANTE` y `GERENTE_FABRICACION`. Solo en Registrada o Validada. "
+        "Envía al menos un campo editable. El ID, tipo, referencia y fórmula son inmutables. "
+        "Los cambios productivos invalidan la validación previa; las observaciones por sí solas conservan el estado."
+    ),
+    openapi_extra={"requestBody": {"required": True}},
+    responses={
+        200: docs.ejemplo({
+            "mensaje": "Orden de fabricación modificada correctamente", "id": docs.ORDEN_ID, "estado": "Registrada",
+        }),
+        **docs.ERRORES_JWT,
+        404: docs.error("Orden inexistente", "No se encontró la orden"),
+        409: docs.error("Estado incompatible o edición concurrente", "La orden fue actualizada por otra solicitud"),
+        422: docs.entrada_invalida("Identificador o edición inválidos", "No se indicó ningún dato a modificar"),
+        500: docs.ERROR_INTERNO,
+    },
+)
 def modificar(
     fabricacion_id: OrdenId,
-    data: FabricacionUpdate | None = None,
+    data: Annotated[FabricacionUpdate | None, Body(openapi_examples={"edicion": {"value": docs.ACTUALIZACION}})] = None,
     service: FabricacionService = Depends(get_fabricacion_service),
     _: dict = Depends(
         require_roles("FABRICANTE", "GERENTE_FABRICACION")
@@ -124,12 +159,30 @@ def modificar(
 
 
 @router.post(
-    "/{fabricacion_id}/validacion",
-    response_model=ValidacionResult,
+    "/{fabricacion_id}/validacion", response_model=ValidacionResult,
+    summary="Validar disponibilidad de materiales",
+    description=(
+        "Roles `FABRICANTE` y `GERENTE_FABRICACION`. Solo en Registrada. "
+        "Verifica el plan decimal contra existencias sin reservar ni descontar. "
+        "Las cadenas sin plan de ensamblaje se bloquean; en mock las existencias son simuladas."
+    ),
     responses={
-        404: {"description": "Orden o fórmula inexistente"},
-        409: {"model": ValidacionError, "description": "Faltantes, datos incompatibles o ensamblaje bloqueado"},
-        503: {"description": "Materiales o Inventario no está disponible"},
+        200: docs.ejemplo({
+            "mensaje": "Materiales disponibles: la orden puede iniciar su fabricación",
+            "id": docs.ORDEN_ID, "estado": "Validada",
+        }),
+        **docs.ERRORES_JWT,
+        404: docs.error("Orden o fórmula inexistente", "No se encontró la orden"),
+        409: {
+            "model": ValidacionError,
+            "description": "Faltantes, plan incompatible, cambio concurrente o ensamblaje bloqueado",
+            **docs.ejemplo({
+                "detail": "Materiales insuficientes para fabricar la orden",
+                "faltantes": [{"codigoMaterial": "MP-00001", "requerido": 6, "disponible": 4, "faltante": 2}],
+            }),
+        },
+        500: docs.ERROR_INTERNO,
+        503: docs.error("Fallo de Materiales o Inventario", MSG_MATERIALES_NO_DISPONIBLE),
     },
 )
 async def validar(
@@ -172,10 +225,19 @@ async def validar(
 
 @router.patch(
     "/{fabricacion_id}/inicio", response_model=InicioResult,
+    summary="Iniciar producción",
+    description=(
+        "Rol `FABRICANTE` asignado a la orden o `GERENTE_FABRICACION`. "
+        "Exige Validada y una fórmula aprobada y coherente con el plan previo. "
+        "En HTTP se exige evidencia de validación HTTP. El ensamblaje nuevo sigue bloqueado."
+    ),
     responses={
-        404: {"description": "Orden o fórmula inexistente"},
-        409: {"description": "Transición, fórmula o ensamblaje bloqueado"},
-        503: {"description": "Materiales no está disponible"},
+        200: docs.ejemplo({**docs.ORDEN, "mensaje": "La orden quedó en producción"}),
+        **docs.ERRORES_JWT,
+        404: docs.error("Orden o fórmula inexistente", "Fabricación no encontrada"),
+        409: docs.error("Transición, fórmula o ensamblaje bloqueado", "La fórmula requiere volver a validar la orden"),
+        500: docs.ERROR_INTERNO,
+        503: docs.error("Fallo de Materiales", MSG_MATERIALES_NO_DISPONIBLE),
     },
 )
 async def iniciar(
@@ -205,10 +267,23 @@ async def iniciar(
 
 @router.get(
     "/{fabricacion_id}/formula", response_model=FormulaRead,
+    summary="Consultar la fórmula de una orden",
+    description=(
+        "Roles `FABRICANTE`, `GERENTE_FABRICACION` y `ENCARGADO_ENSAMBLAJE`. "
+        "Devuelve los componentes por unidad; en mock provienen del simulador. "
+        "Una cadena nueva no tiene fórmula propia."
+    ),
     responses={
-        404: {"description": "Orden o fórmula inexistente, incluido ensamblaje sin fórmula propia"},
-        409: {"description": "Fórmula incompleta o ambigua"},
-        503: {"description": "Materiales no está disponible"},
+        200: docs.ejemplo({
+            "referenciaProducto": "PT-00002",
+            "insumos": [{
+                "codigoMaterial": "MP-00001", "descripcion": "Acero", "cantidadPorUnidad": 3, "unidadMedida": "g",
+            }],
+        }),
+        **docs.ERRORES_JWT,
+        404: docs.error("Orden o fórmula inexistente", "Las cadenas se ensamblan y no tienen fórmula propia"),
+        409: docs.error("Fórmula incompleta o ambigua", "La fórmula está incompleta"),
+        503: docs.error("Fallo de Materiales", MSG_MATERIALES_NO_DISPONIBLE),
     },
 )
 async def formula(
@@ -225,18 +300,30 @@ async def formula(
 
 
 @router.post(
-    "/{fabricacion_id}/cierre",
-    response_model=CierreResult,
-    summary="Cerrar una orden de fabricación (HU_CSFAB_02)",
+    "/{fabricacion_id}/cierre", response_model=CierreResult,
+    summary="Cerrar una orden",
+    description=(
+        "Rol `FABRICANTE`. Cierre irreversible en En Proceso, por la cantidad original y con fecha no futura. "
+        "El 200 puede indicar sincronización pendiente; en mock los movimientos son simulados. "
+        "El ensamblaje sin plan y las operaciones incompatibles con el modo de producción se bloquean."
+    ),
+    openapi_extra={"requestBody": {"required": True}},
     responses={
-        200: {"description": "Orden cerrada, con sincronización confirmada o pendiente"},
-        404: {"description": "Orden inexistente"},
-        409: {"description": "Cierre bloqueado por estado, modo o plan de ensamblaje"},
+        200: {"description": "Orden cerrada; el estado de Inventario puede quedar pendiente", **docs.ejemplo({
+            **docs.ORDEN, "estado": "Cerrada", "sincronizacion": "No Sincronizado",
+            "closed_at": docs.FECHA, "sync_attempts": 1, "mensaje": MSG_CIERRE_PENDIENTE,
+            **docs.CIERRE, "fechaRegistro": docs.FECHA,
+        })},
+        **docs.ERRORES_JWT,
+        404: docs.error("Orden inexistente", "No se encontró la orden"),
+        409: docs.error("Cierre bloqueado por estado, modo o ensamblaje", "No es posible cerrar la orden en su estado actual"),
+        422: docs.entrada_invalida("Identificador o cierre inválidos", "La cantidad producida debe ser igual a la cantidad de la orden"),
+        500: docs.ERROR_INTERNO,
     },
 )
 async def cerrar(
     fabricacion_id: OrdenIdExistente,
-    data: FabricacionCierre | None = None,
+    data: Annotated[FabricacionCierre | None, Body(openapi_examples={"cierre": {"value": docs.CIERRE}})] = None,
     service: FabricacionService = Depends(get_fabricacion_service),
     _: dict = Depends(require_roles("FABRICANTE")),
 ) -> CierreResult:
@@ -258,13 +345,28 @@ async def cerrar(
 
 
 @router.post(
-    "/{fabricacion_id}/sincronizacion",
-    response_model=CierreResult,
-    summary="Reintentar la sincronización de una orden cerrada con Inventario",
+    "/{fabricacion_id}/sincronizacion", response_model=CierreResult,
+    summary="Reintentar movimientos de una orden cerrada",
+    description=(
+        "Roles `FABRICANTE`, `GERENTE_FABRICACION` y `ENCARGADO_ENSAMBLAJE`. "
+        "Solo reenvía movimientos pendientes con evidencia suficiente. Un resultado incierto retorna 503 "
+        "y requiere conciliación. El ensamblaje sin plan se bloquea; en mock los movimientos son simulados."
+    ),
     responses={
-        404: {"description": "Orden inexistente"},
-        409: {"description": "Reintento bloqueado por estado o plan de ensamblaje"},
-        503: {"description": "Inventario no confirma movimientos o se requiere conciliación"},
+        200: docs.ejemplo({
+            **docs.ORDEN, "estado": "Cerrada", "sincronizacion": "Sincronizado",
+            "closed_at": docs.FECHA, "sync_attempts": 2, "mensaje": MSG_SINCRONIZADA,
+            **docs.CIERRE, "fechaRegistro": docs.FECHA,
+        }),
+        **docs.ERRORES_JWT,
+        404: docs.error("Orden inexistente", "Fabricación no encontrada"),
+        409: docs.error("Reintento bloqueado por estado, concurrencia o ensamblaje", "La orden no requiere sincronización"),
+        500: docs.ERROR_INTERNO,
+        503: docs.error(
+            "Inventario no confirma movimientos o se requiere conciliación",
+            "El módulo de Inventario no está disponible por el momento",
+            motivo="Los movimientos requieren conciliación con Inventario",
+        ),
     },
 )
 async def sincronizar(
@@ -290,7 +392,21 @@ async def sincronizar(
     )
 
 
-@router.get("", response_model=FabricacionesListado)
+@router.get(
+    "", response_model=FabricacionesListado,
+    summary="Listar órdenes de fabricación",
+    description=(
+        "Roles `FABRICANTE` y `GERENTE_FABRICACION`. Combina los filtros y devuelve 20 resultados por página. "
+        "El modo urgencia ordena Registradas y Validadas por existencias antes de paginar; en mock son simuladas."
+    ),
+    responses={
+        200: docs.ejemplo({"items": [docs.RESUMEN], "pagina": 1, "tamano": 20, "total": 1}),
+        **docs.ERRORES_JWT,
+        422: docs.entrada_invalida("Filtros inválidos", "La fecha de inicio no puede ser posterior a la fecha de fin"),
+        500: docs.ERROR_INTERNO,
+        503: docs.error("Inventario no disponible en modo urgencia", "El módulo de Inventario no está disponible por el momento"),
+    },
+)
 async def listar(
     consulta: Annotated[ConsultaFabricaciones, Query()],
     service: FabricacionService = Depends(get_fabricacion_service),
@@ -305,10 +421,25 @@ async def listar(
         raise DomainError(MSG_ERROR_INESPERADO, 500) from exc
 
 
-@router.get("/{fabricacion_id}", response_model=FabricacionDetalle)
+@router.get(
+    "/{fabricacion_id}", response_model=FabricacionDetalle,
+    summary="Consultar el detalle de una orden",
+    description=(
+        "Roles `FABRICANTE`, `GERENTE_FABRICACION` y `ENCARGADO_ENSAMBLAJE`. "
+        "Lee la evidencia persistida en ambos modos. Distingue el plan de los consumos confirmados "
+        "y conserva los nombres heredados junto con los nombres camelCase."
+    ),
+    responses={
+        200: docs.ejemplo(docs.DETALLE),
+        **docs.ERRORES_JWT,
+        404: docs.error("Orden inexistente", "No se encontró la orden"),
+        422: docs.entrada_invalida("Identificador o tipoInsumo inválidos", "El tipo de insumo no es válido"),
+        500: docs.ERROR_INTERNO,
+    },
+)
 async def detalle(
-    fabricacion_id: str,
-    tipo_insumo: Annotated[str | None, Query(alias="tipoInsumo")] = None,
+    fabricacion_id: Annotated[str, Path(description="Identificador ORD o UUID histórico", examples=[docs.ORDEN_ID])],
+    tipo_insumo: Annotated[str | None, Query(alias="tipoInsumo", description="Filtra terceros por Motosierra o Kit complementario", examples=["Motosierra"])] = None,
     service: FabricacionService = Depends(get_fabricacion_service),
     _: dict = Depends(require_roles("FABRICANTE", "GERENTE_FABRICACION", "ENCARGADO_ENSAMBLAJE")),
 ) -> FabricacionDetalle:
