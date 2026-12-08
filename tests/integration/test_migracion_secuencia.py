@@ -23,7 +23,7 @@ from app.domain.validators import DatosOrden
 from app.infrastructure.repositories.fabricacion_repository import FabricacionRepository
 
 ANTERIOR = "20261204_notificacion_origen"
-ACTUAL = "20261206_modo_produccion"
+ACTUAL = "20261208_ensamblaje_cadena"
 ORIGEN = "12000000-0000-4000-8000-000000000001"
 INSERTO_HISTORICO = """
     INSERT INTO fabricaciones (
@@ -97,6 +97,8 @@ def test_actualizar_preserva_ordenes_y_nunca_retrocede(
             assert orden.ingreso_inventario == {"estado": "incierto"}
             assert orden.sync_attempts == 2
             assert orden.modo_produccion is None
+            assert orden.formula_id is None
+            assert orden.ensamblaje_cadena is False
         nueva = repo.save(Fabricacion(referencia_material="CAD-1", tipo_producto=TipoProducto.CADENA, cantidad=1))
         assert nueva.id == esperado
 
@@ -113,9 +115,7 @@ def test_altas_manuales_y_desde_notificacion_comparten_secuencia(migraciones_pos
         referencia = f"CAD-{indice}"
         with Session(engine) as db:
             servicio = FabricacionService(db)
-            servicio._consultar_material = AsyncMock()
             servicio._consultar_formula = AsyncMock(return_value={"estado": "APROBADA"})
-            servicio._validar_material_y_formula_notificacion = AsyncMock()
             servicio._obtener_datos_desde_notificacion = AsyncMock(
                 return_value=DatosOrden(TipoProducto.CADENA, referencia, 2**31 - 1, {"paso": "3/8"}),
             )

@@ -31,6 +31,8 @@ class Fabricacion:
     id: str = ""
     estado: EstadoFabricacion = EstadoFabricacion.REGISTRADA
     sincronizacion: EstadoSincronizacion = EstadoSincronizacion.PENDIENTE
+    ensamblaje_cadena: bool = False
+    formula_id: str | None = None
     formula_version: str | None = None
     formula_snapshot: dict | None = None
     created_at: datetime = field(default_factory=lambda: datetime.now(UTC))

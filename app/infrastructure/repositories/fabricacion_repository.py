@@ -36,6 +36,8 @@ class FabricacionRepository:
             "insumos_terceros": entity.insumos_terceros or [],
             "estado": entity.estado,
             "sincronizacion": entity.sincronizacion,
+            "ensamblaje_cadena": entity.ensamblaje_cadena,
+            "formula_id": entity.formula_id,
             "formula_version": entity.formula_version,
             "formula_snapshot": entity.formula_snapshot,
             "modo_produccion": entity.modo_produccion,
@@ -260,6 +262,8 @@ class FabricacionRepository:
         )
         entity.estado = model.estado
         entity.sincronizacion = model.sincronizacion
+        entity.ensamblaje_cadena = model.ensamblaje_cadena
+        entity.formula_id = model.formula_id
         entity.formula_version = model.formula_version
         entity.formula_snapshot = model.formula_snapshot
         entity.modo_produccion = model.modo_produccion

@@ -190,7 +190,7 @@ def sembrar(
 ) -> Fabricacion:
     orden = Fabricacion(
         referencia_material="PT-00001",
-        tipo_producto=TipoProducto.CADENA,
+        tipo_producto=TipoProducto.CUCHILLA,
         cantidad=20,
         id=ID_ORDEN,
         estado=estado,
@@ -244,16 +244,24 @@ def test_cierre_exitoso_registra_el_producto_terminado_y_descuenta_los_materiale
     # 1) Ingreso del producto terminado.
     assert len(inventario.a(INGRESO)) == 1
     assert inventario.a(INGRESO)[0].method == "POST"
+    ref_ingreso = inventario.cuerpo(INGRESO)["referenciaFabricacion"]
+    ref_salida = inventario.cuerpo(SALIDA)["referenciaFabricacion"]
+    assert ref_ingreso.startswith("FI-") and len(ref_ingreso) == 25
+    assert ref_salida.startswith("FS-") and len(ref_salida) == 25
+    assert ref_ingreso != ref_salida
+    assert repo.get(ID_ORDEN).referencia_fabricacion == ID_ORDEN
+    assert repo.get(ID_ORDEN).ingreso_inventario["intentos"][0]["referencia"] == ref_ingreso
+    assert repo.get(ID_ORDEN).salida_inventario["intentos"][0]["referencia"] == ref_salida
     assert inventario.cuerpo(INGRESO) == {
         "codigo": "PT-00001",
         "cantidad": "20",
         "fecha": "20/10/2026",
-        "referenciaFabricacion": ID_ORDEN,
+        "referenciaFabricacion": ref_ingreso,
     }
     # 2) Descuento de materias primas: cantidad por unidad de la fórmula x cantidad producida.
     assert len(inventario.a(SALIDA)) == 1
     assert inventario.cuerpo(SALIDA) == {
-        "referenciaFabricacion": ID_ORDEN,
+        "referenciaFabricacion": ref_salida,
         "fecha": "20/10/2026",
         "lineas": [
             {"codigo": "MP-00001", "cantidad": "50"},
@@ -434,6 +442,8 @@ def test_cierre_divide_lotes_y_no_repite_el_lote_confirmado(entorno):
 
     assert sincronizar(cliente).status_code == 200
     assert inventario.cuerpo(SALIDA, 2)["lineas"] == [{"codigo": "MP-00051", "cantidad": "20"}]
+    referencias = [inventario.cuerpo(SALIDA, i)["referenciaFabricacion"] for i in range(3)]
+    assert referencias[0] != referencias[1] == referencias[2]
     assert len(inventario.a(INGRESO)) == 1
     assert inventario.existencias["MP-00001"] == inventario.existencias["MP-00051"] == 80
 
@@ -944,3 +954,25 @@ def test_429_preserva_retry_after_y_no_dispara_reintentos_de_escritura(entorno, 
     else:
         assert reintento.status_code == 503
         assert len(inventario.peticiones) == peticiones_antes
+
+def test_reintento_parcial_no_mezcla_lineas_del_lote_siguiente(entorno):
+    cliente, repo, inventario = entorno
+    orden = sembrar(repo)
+    componentes = []
+    for numero in range(1, 52):
+        codigo = f"MP-{numero:05d}"
+        componentes.append({"codigo": codigo, "descripcion": codigo, "cantidad": 1, "unidad": "kg"})
+        inventario.existencias[codigo] = 0 if numero == 1 else 100
+    orden.formula_snapshot = {"items": componentes}
+    repo.save(orden)
+
+    assert cerrar(cliente).json()["sincronizacion"] == "No Sincronizado"
+    primer_lote = inventario.cuerpo(SALIDA)
+    assert len(primer_lote["lineas"]) == 50
+    inventario.existencias["MP-00001"] = 100
+    assert sincronizar(cliente).status_code == 200
+    reintento, ultimo = (inventario.cuerpo(SALIDA, i) for i in (1, 2))
+    assert reintento["lineas"] == [{"codigo": "MP-00001", "cantidad": "20"}]
+    assert reintento["referenciaFabricacion"] == primer_lote["referenciaFabricacion"]
+    assert ultimo["lineas"] == [{"codigo": "MP-00051", "cantidad": "20"}]
+    assert ultimo["referenciaFabricacion"] != reintento["referenciaFabricacion"]
