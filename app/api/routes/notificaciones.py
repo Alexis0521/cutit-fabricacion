@@ -3,8 +3,9 @@ import hmac
 import re
 from datetime import UTC, datetime, timedelta
 from typing import Annotated
+from uuid import UUID
 
-from fastapi import APIRouter, Body, Depends, Header, HTTPException, Query, Request, Response
+from fastapi import APIRouter, Body, Depends, Header, HTTPException, Path, Query, Request, Response
 from pydantic import ValidationError
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -39,7 +40,8 @@ _HEX_SHA256 = re.compile(r"^[0-9a-fA-F]{64}$")
     summary="Listar alertas de bajo stock",
     description=(
         "Rol `GERENTE_FABRICACION`. Ordena las alertas por stock actual dividido por el mínimo. "
-        "En HTTP consulta el listado paginado de Notificaciones; en mock devuelve el escenario local."
+        "En HTTP consulta el listado paginado de Notificaciones sin requerir un callback registrado; "
+        "en mock devuelve el escenario local."
     ),
     responses={
         200: docs.ejemplo({"items": [docs.ALERTA]}),
@@ -64,13 +66,40 @@ async def listar_notificaciones_stock(
         raise DomainError(MSG_NOTIFICACIONES_NO_DISPONIBLE, 503) from exc
 
 
+@router.patch(
+    "/fabricaciones/notificaciones/{id}/leida", status_code=204,
+    summary="Marcar una notificación como leída",
+    description=(
+        "Rol `GERENTE_FABRICACION`. Operación idempotente sin cuerpo. En HTTP confirma la lectura "
+        "con Notificaciones sin requerir un callback y en mock actualiza el escenario en memoria. La lectura no registra "
+        "atención ni resuelve la alerta."
+    ),
+    responses={
+        204: {"description": "Notificación leída, incluida una lectura previamente registrada"},
+        **docs.ERRORES_JWT,
+        404: docs.error("UUID no visible para Fabricación", "Notificación no encontrada"),
+        503: docs.error("Fallo de Notificaciones o lectura no confirmada", MSG_NOTIFICACIONES_NO_DISPONIBLE),
+    },
+)
+async def marcar_notificacion_leida(
+    id: Annotated[UUID, Path(description="UUID de la notificación", examples=[docs.ALERTA_ID])],
+    service: FabricacionService = Depends(get_fabricacion_service),
+    _: dict = Depends(require_roles("GERENTE_FABRICACION")),
+) -> Response:
+    await service.marcar_notificacion_leida(id)
+    return Response(status_code=204)
+
+
 @router.post(
     "/fabricaciones/desde-notificacion", status_code=201,
     summary="Registrar desde una alerta",
     description=(
-        "Rol `GERENTE_FABRICACION`. En mock admite el UUID de muestra si la demanda no está cubierta. "
-        "En HTTP consulta el UUID en Notificaciones y verifica el producto en Inventario, "
-        "pero rechaza el alta sin un plan de fabricación autorizado."
+        "Rol `GERENTE_FABRICACION`. Requiere una alerta vigente dirigida a Fabricación. Consulta "
+        "existencias y umbral actuales en Inventario, redondea el déficit hacia arriba y descuenta "
+        "la cobertura de órdenes abiertas aptas para producir la referencia en el modo activo. "
+        "Las cadenas bloqueadas no cuentan. El flujo HTTP no requiere un callback. El plan técnico solo está disponible "
+        "para el escenario mock. Tras guardar intenta marcar la notificación como leída. Si la lectura "
+        "falla, la orden permanece registrada y puede consultarse sin volver a crearla."
     ),
     responses={
         201: docs.ejemplo({
@@ -79,14 +108,15 @@ async def listar_notificaciones_stock(
         **docs.ERRORES_JWT,
         404: docs.error("UUID ausente del listado visible", "Notificación no encontrada"),
         409: docs.error(
-            "Alerta usada o demanda cubierta",
+            "Alerta usada, demanda cubierta o producto ya repuesto",
             "Ya existe una orden en curso que cubre la demanda de este producto",
-            ordenId=docs.ORDEN_ID, notificacionId=docs.ALERTA_ID, puedeMarcarComoAtendida=False,
+            ordenId=docs.ORDEN_ID, ordenesId=[docs.ORDEN_ID], notificacionId=docs.ALERTA_ID,
+            puedeMarcarComoAtendida=False,
         ),
         422: docs.entrada_invalida(
-            "UUID inválido, alerta incompatible, producto inválido o plan no disponible",
+            "UUID inválido, alerta incompatible o no vigente, producto inválido o plan no disponible",
             "No fue posible obtener los datos de la orden desde la notificación",
-            productoId="PT-00001", datosRequeridos=["tipoProducto", "cantidad", "especificaciones"],
+            productoId="PT-00001", datosRequeridos=["tipoProducto", "especificaciones"],
         ),
         500: docs.ERROR_INTERNO,
         503: docs.error("Fallo de Notificaciones o Inventario", MSG_NOTIFICACIONES_NO_DISPONIBLE),

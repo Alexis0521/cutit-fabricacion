@@ -8,6 +8,7 @@ import httpx
 import pytest
 from pydantic import SecretStr
 
+from app.application.schemas.notificacion_schema import FiltrosNotificacionesStock
 from app.core.config import settings
 from app.infrastructure.external.inventario_client import InventarioClient
 from app.infrastructure.external.materiales_client import MaterialesClient
@@ -295,43 +296,47 @@ async def test_notificaciones_retorna_respuesta_de_alerta_ya_activa(
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("tipo_objetivo", ["STOCK_BAJO_PRODUCTO", "CONDICION_URGENTE", None])
-async def test_notificaciones_busca_uuid_exacto_por_paginas(
-    install_http_handler, monkeypatch, tipo_objetivo,
-):
+@pytest.mark.parametrize("resultado", ["encontrada", "ausente", "otro_destino", "otro_uuid", "inconsistente"])
+async def test_notificaciones_consulta_uuid_directamente(install_http_handler, monkeypatch, resultado):
     monkeypatch.setattr(settings, "notificaciones_api_key", SecretStr("fabricacion-api-key"))
     objetivo = NOTIFICACION_STOCK_MOCK
-    otro = {**objetivo.model_dump(mode="json"), "id": str(UUID(int=1))}
-    peticiones = []
+    payload = objetivo.model_dump(mode="json")
+    payload["alerta"] = {
+        "activa": False, "fechaExpiracion": "2026-12-07T12:00:00Z",
+        "fechaResolucion": "2026-12-06T12:00:00Z", "motivoResolucion": "Stock repuesto",
+    }
 
     def responder(request):
         assert request.method == "GET"
-        assert request.url.path == "/notificaciones/estado"
+        assert request.url.path == f"/notificaciones/estado/{objetivo.id}"
         assert request.headers["X-API-Key"] == "fabricacion-api-key"
-        assert request.url.params["tamano"] == "100"
-        pagina = int(request.url.params["pagina"])
-        filtro = request.url.params.get("tipo")
-        peticiones.append((pagina, filtro))
-        items = [otro]
-        if pagina == 2 and tipo_objetivo and filtro in (None, tipo_objetivo):
-            items = [{**objetivo.model_dump(mode="json"), "tipo": tipo_objetivo}]
-        return httpx.Response(200, json={
-            "items": items, "pagina": pagina, "tamano": 100, "totalPaginas": 2, "total": 101,
-        })
+        assert not request.url.params
+        if resultado == "ausente":
+            return httpx.Response(404)
+        if resultado == "otro_destino":
+            payload["destino"] = "inventario"
+        if resultado == "otro_uuid":
+            payload["id"] = str(UUID(int=1))
+        if resultado == "inconsistente":
+            payload["leida"] = True
+        return httpx.Response(200, json=payload)
 
     install_http_handler(responder)
-    encontrado = await NotificacionesClient().obtener_estado(objetivo.id)
-
-    assert peticiones[:2] == [(1, "STOCK_BAJO_PRODUCTO"), (2, "STOCK_BAJO_PRODUCTO")]
-    if tipo_objetivo == "STOCK_BAJO_PRODUCTO":
-        assert len(peticiones) == 2
+    cliente = NotificacionesClient()
+    if resultado in ("otro_uuid", "inconsistente"):
+        with pytest.raises(ValueError):
+            await cliente.obtener_estado(objetivo.id)
     else:
-        assert peticiones[2:] == [(1, None), (2, None)]
-    if tipo_objetivo is None:
-        assert encontrado is None
-    else:
-        assert encontrado.id == objetivo.id
-        assert encontrado.tipo == tipo_objetivo
+        detalle = await cliente.obtener_estado(objetivo.id)
+        if resultado == "encontrada":
+            assert detalle.id == objetivo.id
+            assert detalle.estado == objetivo.estado
+            assert detalle.alerta.activa is False
+            assert detalle.alerta.fechaExpiracion is not None
+            assert detalle.alerta.fechaResolucion is not None
+            assert detalle.alerta.motivoResolucion == "Stock repuesto"
+        else:
+            assert detalle is None
 
 
 @pytest.mark.anyio
@@ -341,7 +346,7 @@ async def test_notificaciones_rechaza_pagina_invalida(install_http_handler, monk
         "items": [], "pagina": 2, "tamano": 100, "totalPaginas": 3, "total": 201,
     }))
     with pytest.raises(ValueError, match="inesperada"):
-        await NotificacionesClient().obtener_estado(UUID(int=1))
+        await NotificacionesClient().listar_bajo_stock(FiltrosNotificacionesStock())
 
 
 @pytest.mark.anyio

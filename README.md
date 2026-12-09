@@ -70,6 +70,7 @@ En Swagger usa **Authorize** con ese token. Para probar otro rol, cambia `role` 
 | `POST /fabricaciones/{id}/cierre` | Fabricante | Recibe `cantidadProducida` y `fechaCierre` en formato `AAAA-MM-DD`. |
 | `POST /fabricaciones/{id}/sincronizacion` | Fabricante, Gerente, Ensamblaje | Reintenta únicamente los movimientos pendientes aptos para reenvío. |
 | `GET /fabricaciones/notificaciones/stock-bajo` | Gerente | Lista alertas por urgencia. Admite `leida`, `desde` y `hasta`. |
+| `PATCH /fabricaciones/notificaciones/{id}/leida` | Gerente | Marca como leída por UUID. Sin cuerpo, idempotente y con respuesta `204`. |
 | `POST /fabricaciones/desde-notificacion` | Gerente | Recibe `{"notificacionId":"<uuid>"}`. El alta en HTTP sigue bloqueada. |
 | `POST /notificaciones/callbacks` | Firma HMAC de Notificaciones | Recibe y deduplica entregas por UUID. |
 | `GET /health` | Público | Comprueba la conexión a PostgreSQL. Devuelve `503` si falla. |
@@ -107,9 +108,15 @@ Cuchilla:
 | --- | --- |
 | **Materiales** | `MATERIALES_BASE_URL`, `MATERIALES_API_KEY`. Consulta `GET /formulas/{id}` para la versión, estado y componentes. El SKU identifica el insumo en Inventario. En órdenes históricas sin asociación explícita, la búsqueda paginada `GET /formulas?buscar=...` conserva los mapeos confirmados de `MATERIALES_FORMULA_POR_REFERENCIA` o la convención explícita `MATERIALES_NOMBRE_FORMULA_ES_REFERENCIA`. Materiales gestiona la evaluación de patentes. |
 | **Inventario** | `INVENTARIO_BASE_URL`, `INVENTARIO_API_KEY`. Consulta `GET /inventario/articulos/{codigo}` y registra movimientos mediante `POST /inventario/ingresos/fabricacion` y `POST /inventario/salidas/fabricacion`. Configura `INVENTARIO_PRODUCTO_POR_REFERENCIA` cuando el flujo heredado use una referencia distinta del código de Inventario, e `INVENTARIO_TERCERO_POR_TIPO` para terceros. Ambos son objetos JSON con equivalencias confirmadas. |
-| **Notificaciones** | `NOTIFICACIONES_BASE_URL`, `NOTIFICACIONES_API_KEY` del rol `fabricacion`. Consulta el listado paginado `GET /notificaciones/estado` y localiza el UUID para el alta. Registra callbacks explícitamente mediante el cliente usando `PUT /notificaciones/callbacks`, `FABRICACION_CALLBACK_URL` pública HTTPS y `NOTIFICACIONES_CALLBACK_SECRET` persistido de forma segura. |
+| **Notificaciones v0.10.0** | `NOTIFICACIONES_BASE_URL`, `NOTIFICACIONES_API_KEY` del rol `fabricacion` y `EXTERNAL_TIMEOUT_SECONDS`. Usa el listado paginado `GET /notificaciones/estado`, el detalle `GET /notificaciones/estado/{id}` y el marcado `PATCH /notificaciones/estado/{id}/leida`. Registra callbacks explícitamente mediante `PUT /notificaciones/callbacks`, con `FABRICACION_CALLBACK_URL` pública HTTPS y `NOTIFICACIONES_CALLBACK_SECRET` persistido de forma segura. |
 
-Los callbacks verifican HMAC-SHA256 sobre la marca de tiempo y el cuerpo original, con una ventana de cinco minutos. La consulta de alertas ordena por `stockActual / stockMinimo`; un mínimo de cero impide calcular la urgencia y devuelve `503`. La ruta de alta desde alerta funciona en mock con el UUID `123e4567-e89b-42d3-a456-426614174000`. En HTTP devuelve `422` cuando falta un plan autorizado con tipo, cantidad y especificaciones, además de la fórmula aprobada si corresponde a una cuchilla. El contrato de Notificaciones disponible permite consultar `leida`; sigue pendiente una operación documentada para cambiar la lectura o registrar la atención.
+Los callbacks verifican HMAC-SHA256 sobre la marca de tiempo y el cuerpo original, con una ventana de cinco minutos. La consulta de alertas ordena por `stockActual / stockMinimo`; un mínimo de cero impide calcular la urgencia y devuelve `503`. El detalle por UUID distingue el estado de lectura (`leida` y `fechaLectura`) del ciclo de vida de la alerta. El marcado confirma la lectura mediante el detalle en HTTP y actualiza en memoria el escenario mock. La respuesta es `404` si el UUID no es visible para Fabricación y `503` si el servicio falla o la lectura no se confirma.
+
+El listado, la consulta por UUID y el marcado como leída funcionan bajo demanda con la API Key de Notificaciones. Se pueden usar desde un despliegue HTTP sin registrar un callback ni configurar su secreto. La entrega automática sí requiere una URL pública HTTPS registrada y el secreto HMAC del callback.
+
+HU09 exige una alerta activa, sin resolución y sin vencimiento alcanzado cuando existe `fechaExpiracion`. Compara las existencias con `umbralMinimo` del artículo de Inventario, redondea el déficit hacia arriba y resta la cobertura de órdenes abiertas aptas de la misma referencia. Las cadenas con ensamblaje bloqueado quedan excluidas. En HTTP se cuentan cuchillas con asociación explícita a fórmula. Las órdenes validadas o en proceso requieren además una captura de fórmula y evidencia compatible con el modo activo. Si las órdenes cubren el déficit, el `409` incluye `ordenId` y `ordenesId`. Si el stock ya alcanza el umbral, incluye el código del producto. Si Inventario no entrega un umbral válido, responde `503`.
+
+En mock, el UUID `123e4567-e89b-42d3-a456-426614174000` tiene un plan simulado de cadena. En HTTP, una demanda pendiente devuelve `422` hasta disponer del tipo y las especificaciones autorizadas del producto, y de un `formulaId` aprobado si es cuchilla. Tras persistir, Fabricación intenta marcar la notificación como leída. Si falla, mantiene el `201` y registra el fallo en logs. El gerente puede usar el PATCH de lectura por separado. El mismo UUID nunca genera otra orden.
 
 El cliente `NotificacionesClient.notificar(...)` envía condiciones urgentes mediante `POST /notificaciones` con el tipo `CONDICION_URGENTE`. Fabricación aún no tiene un disparador automático definido para llamar a ese cliente.
 
@@ -124,7 +131,7 @@ El cliente `NotificacionesClient.notificar(...)` envía condiciones urgentes med
 ### Limitaciones conocidas
 
 - El ensamblaje de cadenas requiere confirmar los componentes y cantidades por modelo y la operación de Inventario para consumir cuchillas.
-- El alta desde alertas en HTTP requiere un plan de fabricación autorizado. Cambiar el estado de lectura o registrar la atención requiere un contrato de Notificaciones.
+- El alta desde alertas en HTTP requiere un plan de fabricación autorizado. Registrar la atención y resolver la alerta son operaciones distintas de la lectura y quedan fuera de este flujo.
 - Los movimientos inciertos se concilian manualmente. Inventario carece de idempotencia documentada y de un endpoint de historial confirmado para este fin.
 
 ## Pruebas y calidad

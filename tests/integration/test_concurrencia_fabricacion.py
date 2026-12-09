@@ -153,28 +153,45 @@ def test_inicio_confirmado_rechaza_modificacion_y_cierre_obsoletos(postgres):
         assert actual.revision_cierre == iniciada.revision_cierre
 
 
-def test_hu09_serializa_dos_notificaciones_distintas_para_la_misma_demanda(postgres):
+def test_hu09_cobertura_http_exige_captura_compatible_en_postgres(postgres):
+    with Session(postgres) as db:
+        repo = FabricacionRepository(db)
+        for formula_capturada in ("form-incorrecta", "form-001"):
+            orden = repo.save(Fabricacion(
+                referencia_material="PT-00001", cantidad=5, tipo_producto=TipoProducto.CUCHILLA,
+                estado=EstadoFabricacion.EN_PROCESO, modo_produccion="http", formula_id="form-001",
+                formula_snapshot={**FORMULA, "formulaId": formula_capturada},
+            ))
+        assert repo.cobertura_demanda("PT-00001", "http") == (5, [orden.id])
+
+
+@pytest.mark.parametrize("cobertura_previa", [0, 2])
+def test_hu09_serializa_dos_notificaciones_distintas_para_la_misma_demanda(postgres, cobertura_previa):
     consulto_primera, permitir_alta = Event(), Event()
     primera, segunda = UUID(int=10), UUID(int=11)
+    previas = [sembrar(postgres, EstadoFabricacion.EN_PROCESO)] if cobertura_previa else []
 
     def registrar(origen):
         with Session(postgres) as db:
             db.execute(text("SET LOCAL lock_timeout = '10s'"))
             servicio = FabricacionService(db)
-            servicio._obtener_datos_desde_notificacion = AsyncMock(
-                return_value=DatosOrden(TipoProducto.CADENA, "CAD-1", 8, {"paso": "3/8"}),
+            servicio._obtener_demanda_desde_notificacion = AsyncMock(return_value=("PT-00001", 8))
+            servicio.marcar_notificacion_leida = AsyncMock()
+            # Plan sint?tico de cuchilla producible para probar la serializaci?n de la cobertura.
+            servicio._plan_reposicion = lambda _, ref, cantidad: DatosOrden(
+                TipoProducto.CUCHILLA, ref, cantidad, {"espesor": "2 mm"},
             )
             if origen == primera:
-                buscar = servicio.repo.buscar_orden_que_cubre_demanda
+                buscar = servicio.repo.cobertura_demanda
 
                 def observar(*args):
                     orden = buscar(*args)
-                    assert orden is None
+                    assert orden == (cobertura_previa, previas)
                     consulto_primera.set()
                     assert permitir_alta.wait(timeout=10)
                     return orden
 
-                servicio.repo.buscar_orden_que_cubre_demanda = observar
+                servicio.repo.cobertura_demanda = observar
             return asyncio.run(servicio.registrar_desde_notificacion(origen))
 
     with ThreadPoolExecutor(max_workers=2) as workers:
@@ -199,14 +216,15 @@ def test_hu09_serializa_dos_notificaciones_distintas_para_la_misma_demanda(postg
         finally:
             permitir_alta.set()
         orden = alta.result(timeout=10)
+        assert orden.cantidad == 8 - cobertura_previa
         with pytest.raises(DomainError, match="cubre la demanda") as error:
             reintento.result(timeout=10)
         assert error.value.status_code == 409
-        assert error.value.extra["ordenId"] == orden.id
+        assert error.value.extra["ordenesId"] == [orden.id, *previas]
         assert error.value.extra["notificacionId"] == str(segunda)
 
     with Session(postgres) as db:
-        assert [entity.id for entity in FabricacionRepository(db).list(0, 20)] == [orden.id]
+        assert {entity.id for entity in FabricacionRepository(db).list(0, 20)} == {*previas, orden.id}
 
 @pytest.mark.parametrize("movimiento", ["ingresar", "descontar"])
 def test_hu02_persiste_reclamo_sin_bloqueos_e_impide_envios_concurrentes(postgres, movimiento):
@@ -339,9 +357,8 @@ def test_operaciones_comparten_bloqueo_de_demanda(
         with Session(postgres) as db:
             servicio = FabricacionService(db)
             servicio._consultar_formula = AsyncMock(return_value=FORMULA)
-            servicio._obtener_datos_desde_notificacion = AsyncMock(
-                return_value=DatosOrden(TipoProducto.CADENA, "CAD-1", 8, {"paso": "3/8"}),
-            )
+            servicio._obtener_demanda_desde_notificacion = AsyncMock(return_value=("PT-00001", 8))
+            servicio.marcar_notificacion_leida = AsyncMock()
             if primero:
                 guardar = servicio.repo.save
 
@@ -355,8 +372,8 @@ def test_operaciones_comparten_bloqueo_de_demanda(
 
             if operacion == "manual":
                 return asyncio.run(servicio.registrar(FabricacionCreate(
-                    tipoProducto="Cadena", referenciaProducto="CAD-1", cantidad=cantidad,
-                    especificaciones={"paso": "3/8"},
+                    tipoProducto="Cuchilla", referenciaProducto="CAD-1", cantidad=cantidad,
+                    especificaciones={"espesor": "2 mm"}, formulaId="form-001",
                 )))
             if operacion == "notificacion":
                 return asyncio.run(servicio.registrar_desde_notificacion(UUID(int=53)))
