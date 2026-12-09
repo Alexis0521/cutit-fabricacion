@@ -41,6 +41,18 @@ class ItemNotificacionResponse(BaseModel):
     stockMinimo: int | None = Field(default=None, strict=True)
 
 
+class AlertaNotificacionResponse(BaseModel):
+    activa: bool = Field(strict=True)
+    fechaExpiracion: AwareDatetime | None = None
+    fechaResolucion: AwareDatetime | None = None
+    motivoResolucion: str | None = None
+
+
+class DetalleNotificacionResponse(ItemNotificacionResponse):
+    fechaLectura: AwareDatetime | None = None
+    alerta: AlertaNotificacionResponse | None = None
+
+
 class ListadoNotificacionesResponse(BaseModel):
     items: list[ItemNotificacionResponse]
     pagina: int = Field(strict=True, ge=1)

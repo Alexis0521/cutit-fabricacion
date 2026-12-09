@@ -11,16 +11,21 @@ import pytest
 from alembic import command
 from alembic.config import Config
 from alembic.script import ScriptDirectory
+from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, text
+from sqlalchemy.exc import ProgrammingError
 from sqlalchemy.orm import Session
 
 from app.application.schemas.fabricacion_schema import FabricacionCreate
 from app.application.services.fabricacion_service import FabricacionService
 from app.core.config import settings
+from app.core.security import current_user
 from app.domain.entities.fabricacion import Fabricacion
 from app.domain.enums.estados import TipoProducto
 from app.domain.validators import DatosOrden
+from app.infrastructure.database.connection import get_db
 from app.infrastructure.repositories.fabricacion_repository import FabricacionRepository
+from app.main import app
 
 ANTERIOR = "20261204_notificacion_origen"
 ACTUAL = "20261208_ensamblaje_cadena"
@@ -67,6 +72,49 @@ def test_base_nueva_con_una_cabeza_y_primer_id(migraciones_postgres):
         assert db.scalar(text("SELECT version_num FROM alembic_version")) == ACTUAL
         repo = FabricacionRepository(db)
         assert repo.siguiente_id() == "ORD-000001"
+
+
+def test_hu07_detalle_de_notificacion_historica_tras_actualizar_esquema(migraciones_postgres, monkeypatch):
+    engine, config = migraciones_postgres
+    command.upgrade(config, "20261206_modo_produccion")
+    with engine.begin() as db:
+        db.execute(text("""
+            INSERT INTO fabricaciones (id, referencia_material, tipo_producto, cantidad, estado,
+                sincronizacion, created_at, sync_attempts, notificacion_origen_id, especificaciones)
+            VALUES ('ORD-000001', 'CAD-1', 'CADENA', 8, 'REGISTRADA', 'PENDIENTE', now(), 0, :origen,
+                '{"paso":"3/8"}')
+        """), {"origen": ORIGEN})
+    with Session(engine) as db:
+        with pytest.raises(ProgrammingError) as error:
+            FabricacionService(db).detalle("ORD-000001")
+        assert error.value.orig.sqlstate == "42703"
+
+    command.upgrade(config, "head")
+
+    def db_local():
+        with Session(engine) as db:
+            yield db
+
+    monkeypatch.setitem(app.dependency_overrides, get_db, db_local)
+    monkeypatch.setitem(app.dependency_overrides, current_user, lambda: {"role": "GERENTE_FABRICACION"})
+    with Session(engine) as db:
+        repo = FabricacionRepository(db)
+        historica = repo.get("ORD-000001")
+        assert historica.notificacion_origen_id == ORIGEN
+        assert historica.ensamblaje_cadena is False
+        # El INSERT histórico anterior no usa el generador. Consume ese valor sin guardar otra orden.
+        assert repo.siguiente_id() == historica.id
+        nueva = repo.save(Fabricacion(
+            referencia_material="CAD-1", tipo_producto=TipoProducto.CADENA, cantidad=4, ensamblaje_cadena=True,
+        ))
+
+    with TestClient(app) as client:
+        for orden_id, cantidad in (("ORD-000001", 8), (nueva.id, 4)):
+            respuesta = client.get(f"/fabricaciones/{orden_id}")
+            assert respuesta.status_code == 200
+            assert respuesta.json()["cantidad"] == cantidad
+            assert respuesta.json()["materialesPrevistos"] == []
+            assert respuesta.json()["materialesConsumidos"] == []
 
 
 @pytest.mark.parametrize(("historicos", "valor", "usado", "esperado"), [
@@ -116,9 +164,11 @@ def test_altas_manuales_y_desde_notificacion_comparten_secuencia(migraciones_pos
         with Session(engine) as db:
             servicio = FabricacionService(db)
             servicio._consultar_formula = AsyncMock(return_value={"estado": "APROBADA"})
-            servicio._obtener_datos_desde_notificacion = AsyncMock(
-                return_value=DatosOrden(TipoProducto.CADENA, referencia, 2**31 - 1, {"paso": "3/8"}),
+            servicio._obtener_demanda_desde_notificacion = AsyncMock(return_value=(referencia, 2**31 - 1))
+            servicio._plan_reposicion = lambda _, ref, cantidad: DatosOrden(
+                TipoProducto.CADENA, ref, cantidad, {"paso": "3/8"},
             )
+            servicio.marcar_notificacion_leida = AsyncMock()
             barrera.wait(timeout=10)
             if indice % 2:
                 return asyncio.run(servicio.registrar_desde_notificacion(UUID(int=indice))).id

@@ -1,14 +1,14 @@
 from collections.abc import Iterator
 from contextlib import contextmanager
 
-from sqlalchemy import case, false, func, select, update
+from sqlalchemy import String, case, cast, false, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from sqlalchemy.sql.elements import ColumnElement
 
 from app.core.exceptions import DomainError
 from app.domain.entities.fabricacion import Fabricacion
-from app.domain.enums.estados import EstadoFabricacion
+from app.domain.enums.estados import EstadoFabricacion, TipoProducto
 from app.domain.validators import FiltrosOrdenes
 from app.infrastructure.database.models import FabricacionModel, SecuenciaOrdenModel
 
@@ -158,28 +158,33 @@ class FabricacionRepository:
                  "puedeMarcarComoAtendida": False},
             )
 
-    def buscar_orden_que_cubre_demanda(
-        self,
-        referencia_material: str,
-        cantidad: int,
-    ) -> Fabricacion | None:
+    def cobertura_demanda(self, referencia_material: str, modo: str) -> tuple[int, list[str]]:
+        orden = FabricacionModel
+        modo_compatible = orden.modo_produccion == modo
+        if modo == "http":
+            # En HTTP la asociación explícita y la captura deben corresponder al mismo plan.
+            producible = (orden.tipo_producto == TipoProducto.CUCHILLA) & orden.formula_id.is_not(None)
+            captura_compatible = orden.formula_snapshot["formulaId"].as_string() == orden.formula_id
+        else:
+            producible = (orden.tipo_producto == TipoProducto.CUCHILLA) | ~orden.ensamblaje_cadena
+            modo_compatible = or_(modo_compatible, orden.modo_produccion.is_(None))
+            captura_compatible = cast(orden.formula_snapshot, String).not_in(("null", "{}"))
+
         stmt = (
-            select(FabricacionModel)
+            select(orden.id, orden.cantidad)
             .where(
-                FabricacionModel.referencia_material == referencia_material,
-                FabricacionModel.estado != EstadoFabricacion.CERRADA,
-                FabricacionModel.cantidad >= cantidad,
+                orden.referencia_material == referencia_material,
+                producible,
+                or_(
+                    orden.estado == EstadoFabricacion.REGISTRADA,
+                    orden.estado.in_((EstadoFabricacion.VALIDADA, EstadoFabricacion.EN_PROCESO))
+                    & modo_compatible & captura_compatible,
+                ),
             )
-            .order_by(
-                FabricacionModel.created_at.asc(),
-                FabricacionModel.id.asc(),
-            )
-            .limit(1)
+            .order_by(orden.cantidad.desc(), orden.created_at, orden.id)
         )
-
-        model = self.db.scalars(stmt).first()
-
-        return self.to_entity(model) if model else None
+        ordenes = self.db.execute(stmt).all()
+        return sum(cantidad for _, cantidad in ordenes), [orden_id for orden_id, _ in ordenes]
 
     @staticmethod
     def _condiciones_listado(filtros: FiltrosOrdenes) -> list[ColumnElement[bool]]:

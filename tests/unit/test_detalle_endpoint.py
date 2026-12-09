@@ -194,20 +194,33 @@ def test_detalle_misma_visibilidad_y_autenticacion(detalle, monkeypatch):
         assert sin_acceso.json() == {"detail": "Acceso no autorizado"}
 
 
-def test_detalle_tipo_invalido_y_error_inesperado(detalle, monkeypatch):
+def test_detalle_tipo_invalido_y_error_inesperado(detalle, monkeypatch, caplog):
     client, guardar, _, _ = detalle
     url = f"/fabricaciones/{guardar()}"
+    caplog.set_level("ERROR", logger="app.api.routes.fabricaciones")
+    monkeypatch.setattr("app.api.routes.fabricaciones.logger.disabled", False)
     invalida = client.get(url, params={"tipoInsumo": "Tornillo"})
     assert invalida.status_code == 422
     assert invalida.json() == {"detail": "El tipo de insumo no es válido"}
 
+    assert not caplog.records
+
     def fallar(*args):
-        raise RuntimeError("error de lectura")
+        try:
+            raise ValueError("valor-privado-de-la-consulta")
+        except ValueError as exc:
+            raise RuntimeError("detalle-interno-privado") from exc
     monkeypatch.setattr(FabricacionRepository, "get", fallar)
 
     respuesta = client.get(url)
     assert respuesta.status_code == 500
     assert respuesta.json() == {"detail": "La operación no pudo completarse, intente nuevamente más tarde"}
+    [aviso] = caplog.records
+    assert "Fallo inesperado en HU07 (RuntimeError, causa ValueError)" in aviso.getMessage()
+    assert "fallar:" in aviso.getMessage()
+    for dato in ("valor-privado-de-la-consulta", "detalle-interno-privado"):
+        assert dato not in aviso.getMessage()
+        assert dato not in respuesta.text
 
 def test_detalle_uuid_valido_inexistente_devuelve_404(detalle):
     client, _, _, escrituras = detalle

@@ -272,10 +272,118 @@ def test_hu08_rechaza_fechas_malformadas_antes_del_servicio(api_client, campo):
     service.listar_notificaciones_stock.assert_not_awaited()
 
 
-def test_hu08_no_publica_rutas_duplicadas_ni_patch_sin_contrato(api_client):
+def test_hu08_publica_solo_el_patch_de_fabricacion(api_client):
     client, _ = api_client
     paths = client.get("/openapi.json").json()["paths"]
     assert STOCK_PATH in paths
     assert "/notificaciones/estado" not in paths
-    assert all(not ruta.endswith("/leida") for ruta in paths)
+    operacion = paths["/fabricaciones/notificaciones/{id}/leida"]["patch"]
+    assert "requestBody" not in operacion
+    assert {"204", "401", "403", "404", "422", "503"} == operacion["responses"].keys()
     assert client.patch(f"/notificaciones/estado/{uuid4()}/leida").status_code == 404
+
+
+@pytest.mark.parametrize(("id_valido", "rol", "status"), [
+    (True, "GERENTE_FABRICACION", 204),
+    (False, "GERENTE_FABRICACION", 422),
+    (True, "FABRICANTE", 403),
+    (True, "ENCARGADO_ENSAMBLAJE", 403),
+    (True, None, 401),
+])
+def test_marcar_leida_autorizacion_y_uuid(api_client, monkeypatch, id_valido, rol, status):
+    client, service = api_client
+    id_notificacion = uuid4()
+    if rol is None:
+        monkeypatch.delitem(app.dependency_overrides, current_user)
+    else:
+        monkeypatch.setitem(app.dependency_overrides, current_user, lambda: {"role": rol})
+    respuesta = client.patch(f"/fabricaciones/notificaciones/{id_notificacion if id_valido else 'invalido'}/leida")
+    assert respuesta.status_code == status
+    if status == 204:
+        assert respuesta.content == b""
+        service.marcar_notificacion_leida.assert_awaited_once_with(id_notificacion)
+    else:
+        service.marcar_notificacion_leida.assert_not_awaited()
+
+
+def test_leer_en_mock_actualiza_filtros_sin_resolver_alerta(stock_client, monkeypatch):
+    from app.core.config import settings
+    from app.infrastructure.external import notificaciones_client
+
+    client, _ = stock_client
+    inicial = notificaciones_client.NOTIFICACION_STOCK_MOCK
+    monkeypatch.setattr(settings, "external_mode", "mock")
+    monkeypatch.setattr(notificaciones_client, "_notificacion_mock", inicial)
+    ruta = f"/fabricaciones/notificaciones/{inicial.id}/leida"
+    assert client.patch(f"/fabricaciones/notificaciones/{uuid4()}/leida").status_code == 404
+    assert client.patch(ruta).status_code == 204
+    leida = notificaciones_client._notificacion_mock
+    assert leida.fechaLectura is not None
+    assert leida.alerta == inicial.alerta
+    assert leida.estado == inicial.estado
+    assert client.patch(ruta).status_code == 204
+    assert notificaciones_client._notificacion_mock == leida
+    assert client.get(STOCK_PATH, params={"leida": "false"}).json() == {"items": []}
+    assert client.get(STOCK_PATH, params={"leida": "true"}).json()["items"][0]["leida"] is True
+
+
+@pytest.mark.parametrize(("escenario", "status", "metodos"), [
+    ("exito_204", 204, ["GET", "PATCH", "GET"]),
+    ("exito_200", 204, ["GET", "PATCH", "GET"]),
+    ("ya_leida", 204, ["GET"]),
+    ("ausente", 404, ["GET"]),
+    ("otro_destino", 404, ["GET"]),
+    ("desaparece", 404, ["GET", "PATCH"]),
+    ("fallo", 503, ["GET", "PATCH"]),
+    ("timeout", 503, ["GET", "PATCH"]),
+    ("inesperado", 503, ["GET", "PATCH"]),
+    ("no_confirmada", 503, ["GET", "PATCH", "GET"]),
+    ("detalle_invalido", 503, ["GET"]),
+])
+def test_leer_http_simulado(stock_client, monkeypatch, escenario, status, metodos):
+    import httpx
+    from pydantic import SecretStr
+
+    from app.core.config import settings
+    from app.infrastructure.external.notificaciones_client import NOTIFICACION_STOCK_MOCK
+
+    client, _ = stock_client
+    item = NOTIFICACION_STOCK_MOCK
+    monkeypatch.setattr(settings, "external_mode", "http")
+    monkeypatch.setattr(settings, "notificaciones_base_url", "https://notificaciones.example/")
+    monkeypatch.setattr(settings, "notificaciones_api_key", SecretStr("clave-simulada"))
+    monkeypatch.setattr(settings, "notificaciones_callback_secret", SecretStr(""))
+    peticiones = []
+
+    def responder(request):
+        peticiones.append(request.method)
+        assert request.headers["X-API-Key"] == "clave-simulada"
+        assert request.extensions["timeout"]["read"] == settings.external_timeout_seconds
+        if request.method == "PATCH":
+            assert request.url.path == f"/notificaciones/estado/{item.id}/leida"
+            assert request.content == b""
+            if escenario == "timeout":
+                raise httpx.ReadTimeout("timeout simulado", request=request)
+            return httpx.Response({
+                "desaparece": 404, "fallo": 500, "inesperado": 202, "exito_200": 200,
+            }.get(escenario, 204))
+        assert request.url.path == f"/notificaciones/estado/{item.id}"
+        if escenario == "ausente":
+            return httpx.Response(404)
+        if escenario == "detalle_invalido":
+            return httpx.Response(200, json={"leida": True})
+        payload = item.model_dump(mode="json")
+        if escenario == "otro_destino":
+            payload["destino"] = "inventario"
+        if escenario == "ya_leida" or (len(peticiones) == 3 and escenario.startswith("exito")):
+            payload.update(leida=True, fechaLectura="2026-12-07T12:00:00Z")
+        return httpx.Response(200, json=payload)
+
+    cliente_http = httpx.AsyncClient
+    monkeypatch.setattr(
+        httpx, "AsyncClient",
+        lambda **kwargs: cliente_http(transport=httpx.MockTransport(responder), **kwargs),
+    )
+    respuesta = client.patch(f"/fabricaciones/notificaciones/{item.id}/leida")
+    assert respuesta.status_code == status
+    assert peticiones == metodos
