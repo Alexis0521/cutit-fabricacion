@@ -9,14 +9,16 @@ import httpx
 from pydantic import SecretStr
 
 from app.application.schemas.notificacion_schema import (
+    AlertaNotificacionResponse,
     CondicionUrgenteCreate,
+    DetalleNotificacionResponse,
     FiltrosNotificacionesStock,
     ItemNotificacionResponse,
     ListadoNotificacionesResponse,
 )
 from app.core.config import settings
 
-NOTIFICACION_STOCK_MOCK = ItemNotificacionResponse(
+NOTIFICACION_STOCK_MOCK = DetalleNotificacionResponse(
     id=UUID("123e4567-e89b-42d3-a456-426614174000"),
     tipo="STOCK_BAJO_PRODUCTO",
     destino="fabricacion",
@@ -28,29 +30,74 @@ NOTIFICACION_STOCK_MOCK = ItemNotificacionResponse(
     nombre="Cadena diamantada",
     stockActual=2,
     stockMinimo=10,
+    alerta=AlertaNotificacionResponse(activa=True),
 )
+_notificacion_mock = NOTIFICACION_STOCK_MOCK
 
 
 class NotificacionesClient:
     async def obtener_estado(
         self, notificacion_id: UUID
-    ) -> ItemNotificacionResponse | None:
+    ) -> DetalleNotificacionResponse | None:
         if settings.external_mode == "mock":
-            return NOTIFICACION_STOCK_MOCK if notificacion_id == NOTIFICACION_STOCK_MOCK.id else None
+            return _notificacion_mock if notificacion_id == _notificacion_mock.id else None
+
+        async with httpx.AsyncClient(timeout=settings.external_timeout_seconds) as client:
+            return await self._obtener_detalle(client, self._api_key_header(), notificacion_id)
+
+    async def marcar_leida(self, notificacion_id: UUID) -> bool:
+        global _notificacion_mock
+        if settings.external_mode == "mock":
+            detalle = await self.obtener_estado(notificacion_id)
+            if detalle is None:
+                return False
+            if not detalle.leida:
+                _notificacion_mock = detalle.model_copy(update={"leida": True, "fechaLectura": datetime.now(UTC)})
+            return True
 
         headers = self._api_key_header()
         async with httpx.AsyncClient(timeout=settings.external_timeout_seconds) as client:
-            for filtros in ({"tipo": "STOCK_BAJO_PRODUCTO"}, {}):
-                async for item in self._iterar_estado(client, headers, filtros):
-                    if item.id == notificacion_id and item.destino == "fabricacion":
-                        return item
-        return None
+            detalle = await self._obtener_detalle(client, headers, notificacion_id)
+            if detalle is None:
+                return False
+            if detalle.leida:
+                return True
+            response = await client.patch(f"{self._url_estado(notificacion_id)}/leida", headers=headers)
+            if response.status_code == 404:
+                return False
+            response.raise_for_status()
+            if response.status_code not in (200, 204):
+                raise ValueError("Estado HTTP inesperado al marcar la notificación como leída")
+            confirmacion = await self._obtener_detalle(client, headers, notificacion_id)
+            if confirmacion is None or not confirmacion.leida:
+                raise ValueError("Notificaciones no confirmó el estado de lectura")
+            return True
+
+    async def _obtener_detalle(
+        self, client: httpx.AsyncClient, headers: dict[str, str], notificacion_id: UUID,
+    ) -> DetalleNotificacionResponse | None:
+        response = await client.get(self._url_estado(notificacion_id), headers=headers)
+        if response.status_code == 404:
+            return None
+        response.raise_for_status()
+        if response.status_code != 200:
+            raise ValueError("Estado HTTP inesperado al consultar la notificación")
+        detalle = DetalleNotificacionResponse.model_validate(response.json())
+        if detalle.id != notificacion_id:
+            raise ValueError("Notificaciones devolvió un UUID distinto del solicitado")
+        if detalle.leida != (detalle.fechaLectura is not None):
+            raise ValueError("Notificaciones devolvió un estado de lectura inconsistente")
+        return detalle if detalle.destino == "fabricacion" else None
+
+    @staticmethod
+    def _url_estado(notificacion_id: UUID) -> str:
+        return f"{settings.notificaciones_base_url.rstrip('/')}/notificaciones/estado/{notificacion_id}"
 
     async def listar_bajo_stock(
         self, filtros: FiltrosNotificacionesStock,
     ) -> list[ItemNotificacionResponse]:
         if settings.external_mode == "mock":
-            item = NOTIFICACION_STOCK_MOCK
+            item = _notificacion_mock
             if (
                 (filtros.leida is not None and item.leida != (filtros.leida == "true"))
                 or (filtros.desde is not None and item.fechaRegistro < filtros.desde)

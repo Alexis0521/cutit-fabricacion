@@ -37,7 +37,15 @@ class InventarioClient:
             raise ValueError("Existencias inválidas") from exc
         if not existencias.is_finite() or existencias < 0:
             raise ValueError("Existencias inválidas")
-        return {"disponible": existencias, "tipo": tipo, "unidadMedida": unidad}
+        ficha = {"disponible": existencias, "tipo": tipo, "unidadMedida": unidad}
+        if "umbralMinimo" in articulo:
+            ficha["umbralMinimo"] = articulo["umbralMinimo"]
+        return ficha
+
+    async def consultar_reposicion(self, codigo: str) -> dict:
+        if settings.external_mode == "mock" and codigo == "PT-00001":
+            return {"disponible": Decimal(2), "umbralMinimo": Decimal(10), "tipo": PRODUCTO_TERMINADO}
+        return await self.consultar_disponibilidad(codigo)
 
     async def ingresar(self, referencia: str, fecha: date, codigo: str, cantidad: int) -> bool:
         if settings.external_mode == "mock":

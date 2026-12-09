@@ -1,4 +1,6 @@
+import logging
 import re
+from traceback import extract_tb
 from typing import Annotated
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Path, Query
@@ -32,6 +34,7 @@ from app.core.security import require_roles
 from app.domain.enums.estados import EstadoSincronizacion
 
 router = APIRouter(prefix="/fabricaciones", tags=["Fabricaciones"])
+logger = logging.getLogger(__name__)
 
 PATRON_ORDEN_ID = (
     r"^(?:ORD-\d{6,}|[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-"
@@ -450,4 +453,9 @@ async def detalle(
     except DomainError:
         raise
     except Exception as exc:
+        causa = exc.__cause__ or exc
+        # Las excepciones de la base de datos pueden incluir SQL y parámetros sensibles.
+        traza = " -> ".join(f"{marco.name}:{marco.lineno}" for marco in extract_tb(exc.__traceback__))
+        logger.error("Fallo inesperado en HU07 (%s, causa %s). Traza: %s",
+                     type(exc).__name__, type(causa).__name__, traza)
         raise DomainError(MSG_ERROR_INESPERADO, 500) from exc

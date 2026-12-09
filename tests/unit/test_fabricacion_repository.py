@@ -132,103 +132,45 @@ def repository():
         EstadoFabricacion.EN_PROCESO,
     ],
 )
-def test_buscar_orden_que_cubre_demanda(repository, estado):
-    entity = Fabricacion(
-        referencia_material="CAD-1",
-        tipo_producto=TipoProducto.CADENA,
-        cantidad=50,
-        estado=estado,
-    )
-
-    guardada = repository.save(entity)
-
-    resultado = repository.buscar_orden_que_cubre_demanda(
-        "CAD-1", 30
-    )
-
-    assert resultado is not None
-    assert resultado.id == guardada.id
-    assert resultado.cantidad == 50
+def test_cobertura_cuenta_estados_abiertos(repository, estado):
+    orden = repository.save(Fabricacion(
+        referencia_material="CAD-1", tipo_producto=TipoProducto.CADENA, cantidad=50, estado=estado,
+        formula_snapshot={"formulaId": "form-001"},
+    ))
+    assert repository.cobertura_demanda("CAD-1", "mock") == (50, [orden.id])
 
 
-def test_buscar_orden_cubre_demanda_exacta(repository):
-    entity = Fabricacion(
-        referencia_material="CAD-1",
-        tipo_producto=TipoProducto.CADENA,
-        cantidad=30,
-        estado=EstadoFabricacion.REGISTRADA,
-    )
-
-    guardada = repository.save(entity)
-
-    resultado = repository.buscar_orden_que_cubre_demanda(
-        "CAD-1", 30
-    )
-
-    assert resultado is not None
-    assert resultado.id == guardada.id
-
-
-@pytest.mark.parametrize(
-    ("referencia", "cantidad", "estado"),
-    [
-        ("CAD-1", 20, EstadoFabricacion.REGISTRADA),
-        ("CAD-1", 100, EstadoFabricacion.CERRADA),
-        ("CAD-2", 100, EstadoFabricacion.EN_PROCESO),
-    ],
-)
-def test_buscar_orden_ignora_ordenes_no_validas(
-    repository,
-    referencia,
-    cantidad,
-    estado,
-):
-    entity = Fabricacion(
-        referencia_material=referencia,
-        tipo_producto=TipoProducto.CADENA,
-        cantidad=cantidad,
-        estado=estado,
-    )
-
-    repository.save(entity)
-
-    resultado = repository.buscar_orden_que_cubre_demanda(
-        "CAD-1", 30
-    )
-
-    assert resultado is None
+def test_cobertura_suma_parciales_y_excluye_cerradas_y_otras_referencias(repository):
+    assert repository.cobertura_demanda("CAD-1", "mock") == (0, [])
+    primera = repository.save(Fabricacion(
+        referencia_material="CAD-1", tipo_producto=TipoProducto.CADENA, cantidad=3,
+    ))
+    segunda = repository.save(Fabricacion(
+        referencia_material="CAD-1", tipo_producto=TipoProducto.CADENA, cantidad=5,
+        estado=EstadoFabricacion.EN_PROCESO, formula_snapshot={"formulaId": "form-001"},
+    ))
+    for referencia, estado in (
+        ("CAD-1", EstadoFabricacion.CERRADA), ("CAD-2", EstadoFabricacion.VALIDADA),
+    ):
+        repository.save(Fabricacion(
+            referencia_material=referencia, tipo_producto=TipoProducto.CADENA, cantidad=100, estado=estado,
+        ))
+    assert repository.cobertura_demanda("CAD-1", "mock") == (8, [segunda.id, primera.id])
 
 
-def test_buscar_orden_sin_registros(repository):
-    resultado = repository.buscar_orden_que_cubre_demanda(
-        "CAD-1", 30
-    )
-
-    assert resultado is None
-
-
-def test_buscar_orden_prioriza_la_mas_antigua(repository):
-    primera = repository.save(
-        Fabricacion(
-            referencia_material="CAD-1",
-            tipo_producto=TipoProducto.CADENA,
-            cantidad=50,
-            estado=EstadoFabricacion.REGISTRADA,
-        )
-    )
-
-    repository.save(
-        Fabricacion(
-            referencia_material="CAD-1",
-            tipo_producto=TipoProducto.CADENA,
-            cantidad=80,
-            estado=EstadoFabricacion.VALIDADA,
-        )
-    )
-
-    resultado = repository.buscar_orden_que_cubre_demanda(
-        "CAD-1", 30
-    )
-
-    assert resultado is not None
-    assert resultado.id == primera.id
+@pytest.mark.parametrize(("modo", "tipo", "ensamblaje", "formula_id", "evidencia", "captura", "esperada"), [
+    ("mock", TipoProducto.CADENA, True, None, None, None, 0),
+    ("http", TipoProducto.CADENA, False, "form-001", "http", {"formulaId": "form-001"}, 0),
+    ("http", TipoProducto.CUCHILLA, False, None, "http", {"formulaId": "form-001"}, 0),
+    ("http", TipoProducto.CUCHILLA, False, "form-001", "mock", {"formulaId": "form-001"}, 0),
+    ("http", TipoProducto.CUCHILLA, False, "form-001", "http", None, 0),
+    ("http", TipoProducto.CUCHILLA, False, "form-001", "http", {"formulaId": "form-002"}, 0),
+    ("http", TipoProducto.CUCHILLA, False, "form-001", "http", {"formulaId": "form-001"}, 10),
+])
+def test_cobertura_exige_orden_producible(repository, modo, tipo, ensamblaje, formula_id, evidencia, captura, esperada):
+    orden = repository.save(Fabricacion(
+        referencia_material="PT-00001", tipo_producto=tipo, cantidad=10,
+        estado=EstadoFabricacion.EN_PROCESO, ensamblaje_cadena=ensamblaje,
+        formula_id=formula_id, modo_produccion=evidencia, formula_snapshot=captura,
+    ))
+    assert repository.cobertura_demanda("PT-00001", modo) == (esperada, [orden.id] if esperada else [])
